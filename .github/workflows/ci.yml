@@ -15,8 +15,8 @@ jobs:
       matrix:
         toolchain: [stable, "1.85"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ matrix.toolchain }}
           components: rustfmt,clippy
@@ -29,3 +29,91 @@ jobs:
       - env:
           RUST_TEST_THREADS: "1"
         run: cargo test --workspace --locked
+
+  # e2e 与 release.yml 的 x86_64 腿跑同一套脚本和失败取证逻辑，在 PR CI 里
+  # 前移执行，loopback 回归不再等到发版才跑
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      # nc powers the forward endpoint probes in e2e; the runner image may not
+      # ship it
+      - name: e2e tools
+        run: sudo apt-get install -y --no-install-recommends netcat-openbsd iputils-ping
+      # release profile 带 fat LTO，冷缓存全量构建预计数分钟，超时给足
+      - run: cargo build --release --locked
+      - name: e2e loopback
+        shell: bash {0}
+        run: |
+          log="$RUNNER_TEMP/e2e.out"
+          # environment fingerprint; attached to the diag artifact on failure
+          {
+            echo "uname: $(uname -a)"
+            echo "bash: $(bash --version | head -1)"
+            echo "sh: $(ls -la /bin/sh 2>&1)"
+            echo "python3: $(command -v python3 || echo MISSING) $(python3 --version 2>&1)"
+            echo "nc: $(command -v nc || echo MISSING) $(nc -h 2>&1 | head -1)"
+            echo "openssl: $(command -v openssl || echo MISSING) $(openssl version 2>&1)"
+            echo "curl: $(command -v curl || echo MISSING)"
+            echo "sha256sum: $(command -v sha256sum || echo MISSING)"
+            echo "shasum: $(command -v shasum || echo MISSING)"
+            echo "XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-<unset>}"
+            echo "HOME=$HOME USER=$(id -un 2>/dev/null)"
+          } > "$RUNNER_TEMP/e2e-env.txt" 2>&1
+          if BIN="$PWD/target/release" bash scripts/e2e.sh >"$log" 2>&1; then
+            tail -5 "$log"
+            exit 0
+          fi
+          # step logs are not readable without admin tokens; mirror the failure
+          # into check annotations and a diag artifact (uploaded even though
+          # this step fails)
+          grep -E '^(FAIL \||error:)' "$log" | head -20 | while IFS= read -r l; do
+            echo "::error::$l"
+          done
+          d=$(sed -n 's/.*dir \(\/tmp\/exvia-e2e-[^ )]*\).*/\1/p' "$log" | head -1)
+          {
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "ref: $GITHUB_REF_NAME @ $GITHUB_SHA"
+            echo
+            echo '```text'
+            cat "$RUNNER_TEMP/e2e-env.txt"
+            echo '```'
+            echo
+            echo '```text'
+            cat "$log"
+            echo '```'
+            for f in relay.log agent.log cargo-test.log; do
+              if [ -n "$d" ] && [ -f "$d/$f" ]; then
+                echo; echo "### $f (tail 80)"; echo '```text'
+                tail -80 "$d/$f"
+                echo '```'
+              fi
+            done
+          } > "$GITHUB_WORKSPACE/e2e-diag.md"
+          exit 1
+
+      - name: upload e2e diag
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: e2e-diag
+          if-no-files-found: ignore
+          path: e2e-diag.md
+
+  # 依赖告警门禁：RUSTSEC 命中默认直接红，告警级条目显式 --ignore 并注明原因
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        with:
+          tool: cargo-audit
+      # RUSTSEC-2025-0134：rustls-pemfile 宣布停止维护（非漏洞）。本仓库代码已
+      # 迁移 rustls-pki-types，但 axum-server 仍传递依赖它；等 axum-server 移除后
+      # 本 ignore 即可删除
+      - run: cargo audit --ignore RUSTSEC-2025-0134

@@ -2,11 +2,18 @@
 .DS_Store
 *.sqlite3
 
+# Serena 工具缓存，不入库
+.serena/
+
 # 构建产物（make srpm 输出），不入库
 /dist/
 
 # 运行期数据与身份文件，永远不该提交
+/data/
 relay-data/
+*.db
+*.db-shm
+*.db-wal
 *.identity
 identity.json
 cli-identity.json

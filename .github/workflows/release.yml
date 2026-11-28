@@ -35,7 +35,7 @@ jobs:
             method: zigbuild
             rpm_target: loongarch64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: host deps
         env:
@@ -57,21 +57,23 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends netcat-openbsd iputils-ping
 
       - if: matrix.method == 'zigbuild'
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.16.0
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}
 
       - if: matrix.method == 'zigbuild'
-        run: cargo install cargo-zigbuild --locked
+        # 固定交叉构建工具版本：新版本引入的 zig 目标/链接行为变化先经过
+        # 人工验证再升级
+        run: cargo install cargo-zigbuild --locked --version 0.24.1
 
       - name: unit tests
         if: matrix.method == 'native'
@@ -143,7 +145,7 @@ jobs:
 
       - name: upload e2e diag
         if: always() && matrix.name == 'x86_64'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: e2e-diag
           if-no-files-found: ignore
@@ -203,16 +205,21 @@ jobs:
           mkdir -p dist-assets
           cp -a "$HOME"/rpmbuild/RPMS/*/*.rpm dist-assets/
           cp -a exvia-*-linux-musl.tar.gz dist-assets/
+          # 每个腿只见过自己的产物，且三腿写同名 SHA256SUMS 会在 release 的
+          # merge-multiple 合并里同名冲突，因此按腿命名；求和先写工作区根再
+          # 移入 dist-assets，避免 glob 展开把 sums 文件自身也算进去
+          ( cd dist-assets && sha256sum -- * ) > "SHA256SUMS-${{ matrix.name }}"
+          mv "SHA256SUMS-${{ matrix.name }}" dist-assets/
 
       - name: upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.name }}
           path: dist-assets
 
       - name: upload src.rpm (x86_64)
         if: matrix.name == 'x86_64'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: srpms
           path: ~/rpmbuild/SRPMS/*.src.rpm
@@ -224,12 +231,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           merge-multiple: true
           path: dist
       - name: publish
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*
           prerelease: ${{ contains(github.ref_name, '-') }}

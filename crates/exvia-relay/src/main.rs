@@ -227,6 +227,9 @@ enum TokenCmd {
     Create {
         #[arg(long)]
         label: Option<String>,
+        /// validity of the token in minutes; 0 = never expires (not recommended: a leaked token then works forever)
+        #[arg(long, default_value_t = 30)]
+        ttl_minutes: u64,
         #[arg(long, default_value = "data")]
         data_dir: PathBuf,
     },
@@ -248,10 +251,37 @@ enum TokenCmd {
     },
 }
 
+// 伪装页：把未知路径的固定指纹混入"某处遗漏的默认页"这一最常见类别（仿
+// nginx 默认欢迎页，静态自包含、不引用外部资源）。指纹依然存在——内容恒定、
+// 无动态渲染；如需更强拟态（随路径变化、贴合真实站点），应在部署侧反代处理。
 async fn decoy() -> impl IntoResponse {
     Html(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>It works</title></head>\
-         <body><h1>Welcome</h1><p>This site is under construction.</p></body></html>",
+        r#"<!DOCTYPE html>
+<html>
+<head>
+<title>Welcome to nginx!</title>
+<style>
+    body {
+        width: 35em;
+        margin: 0 auto;
+        font-family: Tahoma, Verdana, Arial, sans-serif;
+    }
+</style>
+</head>
+<body>
+<h1>Welcome to nginx!</h1>
+<p>If you see this page, the nginx web server is successfully installed and
+working. Further configuration is required.</p>
+
+<p>For online documentation and support please refer to
+<a href="http://nginx.org/">nginx.org</a>.<br/>
+Commercial support is available at
+<a href="http://nginx.com/">nginx.com</a>.</p>
+
+<p><em>Thank you for using nginx.</em></p>
+</body>
+</html>
+"#,
     )
 }
 
@@ -543,6 +573,11 @@ fn machine_cmd(cmd: MachineCmd) -> anyhow::Result<()> {
     }
 }
 
+/// 审计可选文本列过滤控制字符；None（空列）原样返回，占位符由调用方决定。
+fn audit_text(v: Option<String>) -> Option<String> {
+    v.map(|s| exvia_proto::strip_control(&s))
+}
+
 fn audit_cmd(limit: i64, data_dir: PathBuf) -> anyhow::Result<()> {
     let st = open_state(&data_dir)?;
     println!(
@@ -553,9 +588,10 @@ fn audit_cmd(limit: i64, data_dir: PathBuf) -> anyhow::Result<()> {
         println!(
             "{:<12} {:<12} {:<34} {:<10} {:>10} {:>10} {:>8}",
             ts,
-            user.unwrap_or_else(|| "-".into()),
-            machine.unwrap_or_else(|| "-".into()),
-            kind,
+            // username/machine_id 是对端可控输入，回放终端前过滤控制字符
+            audit_text(user).unwrap_or_else(|| "-".into()),
+            audit_text(machine).unwrap_or_else(|| "-".into()),
+            exvia_proto::strip_control(&kind),
             up,
             down,
             ms
@@ -666,6 +702,22 @@ fn export_cmd(
         machine.as_deref(),
         limit.clamp(1, 10_000_000),
     )?;
+    // username/machine_id 等文本列是对端可控输入，CSV/JSONL 落盘前统一过滤控制
+    // 字符，防止在终端回放转义序列（CSV 公式注入另行处理，不在本次范围）
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(|(ts, u, m, kind, up, down, ms)| {
+            (
+                ts,
+                audit_text(u),
+                audit_text(m),
+                exvia_proto::strip_control(&kind),
+                up,
+                down,
+                ms,
+            )
+        })
+        .collect();
     let mut body = String::with_capacity(rows.len() * 96);
     if format == "csv" {
         body.push_str("ts,iso,user,machine,kind,bytes_up,bytes_down,duration_ms\n");
@@ -830,21 +882,32 @@ fn auth_cmd(cmd: AuthCmd) -> anyhow::Result<()> {
 
 fn token_cmd(cmd: TokenCmd) -> anyhow::Result<()> {
     match cmd {
-        TokenCmd::Create { label, data_dir } => {
+        TokenCmd::Create {
+            label,
+            ttl_minutes,
+            data_dir,
+        } => {
             let st = open_state(&data_dir)?;
-            let token = st.create_token(label.as_deref())?;
+            let token = st.create_token(label.as_deref(), ttl_minutes)?;
             println!("{token}");
-            println!("(one-time token, used by the agent on enroll, then void)");
+            if ttl_minutes == 0 {
+                println!("(one-time token, never expires — not recommended; revoke with: exvia-relay token revoke <id>)");
+            } else {
+                println!("(one-time token, expires in {ttl_minutes} minutes)");
+            }
         }
         TokenCmd::List { data_dir } => {
             let st = open_state(&data_dir)?;
-            for (id, label, created, used) in st.list_tokens()? {
+            for (id, label, created, used, expires) in st.list_tokens()? {
                 println!(
-                    "#{id}  {}  created={} {}",
+                    "#{id}  {}  created={} {} {}",
                     label.unwrap_or_else(|| "-".into()),
                     created,
                     used.map(|u| format!("used@{u}"))
-                        .unwrap_or_else(|| "unused".into())
+                        .unwrap_or_else(|| "unused".into()),
+                    expires
+                        .map(|e| format!("expires@{e}"))
+                        .unwrap_or_else(|| "no-expiry".into())
                 );
             }
         }
@@ -967,5 +1030,33 @@ mod tests {
         // 巨大值（上限校验前的防御）也不 panic；位模式为负的输入按负数处理（永不清理）
         assert_eq!(audit_cutoff(1000, i64::MAX), Some(0));
         assert_eq!(audit_cutoff(1000, u64::MAX as i64), None);
+    }
+
+    /// 审计输出过滤：表格/导出前剥掉对端可控文本列里的控制字符。
+    #[test]
+    fn audit_output_filters_control_chars() {
+        let st = RelayState::in_memory().unwrap();
+        st.audit_write(
+            Some("we\u{1b}[31m1\u{1b}[0mb"),
+            Some("ho\u{7f}st"),
+            "she\u{8}ll",
+            1,
+            2,
+            3,
+        );
+        let (_, user, machine, kind, ..) = st.audit_list(10).unwrap().remove(0);
+        let user = audit_text(user).unwrap_or_else(|| "-".into());
+        let machine = audit_text(machine).unwrap_or_else(|| "-".into());
+        let kind = exvia_proto::strip_control(&kind);
+        assert_eq!(user, "we[31m1[0mb"); // ESC 剥掉、正文保留
+        assert_eq!(machine, "host");
+        assert_eq!(kind, "shell");
+        for s in [&user, &machine, &kind] {
+            assert!(
+                !s.chars().any(char::is_control),
+                "still has control chars: {s:?}"
+            );
+        }
+        assert_eq!(audit_text(None), None);
     }
 }

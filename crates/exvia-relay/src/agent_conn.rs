@@ -24,6 +24,10 @@ use crate::state::{self, send_json, AgentConn, SharedState};
 
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// 身份不在本中继登记表时的告知文案（RegisterErr 借用 enroll 路径的既有变体）。
+const MACHINE_UNKNOWN_REASON: &str =
+    "machine unknown on this relay; deleted or wrong server — re-enroll";
+
 fn version_mismatch(version: &str) -> String {
     format!(
         "{}, upgrade the agent",
@@ -82,8 +86,10 @@ pub async fn handle_agent(
         let msg: AgentToRelay = match serde_json::from_str(&text) {
             Ok(m) => m,
             Err(e) => {
-                tracing::debug!("agent control message parse failed: {e}");
-                break;
+                // 滚动升级时新版中继的新消息会令旧 agent 解析失败；踢掉只会造成
+                // 无限重连循环。warn 后忽略该帧继续：认证窗口与有界队列天然限流。
+                tracing::warn!("agent control message parse failed, frame ignored: {e}");
+                continue;
             }
         };
         match (msg, &mut auth) {
@@ -222,7 +228,21 @@ pub async fn handle_agent(
                 let pubkey = match state.get_machine_pubkey(&machine_id) {
                     Ok(Some(p)) => p,
                     _ => {
-                        tracing::warn!("challenge verify failed: unknown machine {machine_id}");
+                        // 断开前先告知原因：只发 "connection closed" 的话 agent 会无限
+                        // 重连，分不清网络故障和身份被删。machine_id 对端可控，日志过滤。
+                        tracing::warn!(
+                            "challenge verify failed: unknown machine {}",
+                            exvia_proto::strip_control(&machine_id)
+                        );
+                        send_json(
+                            &outgoing_tx,
+                            &RelayToAgent::RegisterErr {
+                                reason: MACHINE_UNKNOWN_REASON.into(),
+                            },
+                        )
+                        .await;
+                        // 留一拍让原因帧刷出去再拆连接（同 Kick 的做法）
+                        tokio::time::sleep(Duration::from_millis(200)).await;
                         break;
                     }
                 };
@@ -271,11 +291,28 @@ pub async fn handle_agent(
                             );
                             drop(guard.take()); // 已认证，释放未认证配额
                         } else {
+                            // 验签通过但登记已被删（两次查询的间隙）：同样先告知再断
+                            tracing::warn!(
+                                "challenge verify failed: machine vanished {}",
+                                exvia_proto::strip_control(&machine_id)
+                            );
+                            send_json(
+                                &outgoing_tx,
+                                &RelayToAgent::RegisterErr {
+                                    reason: MACHINE_UNKNOWN_REASON.into(),
+                                },
+                            )
+                            .await;
+                            tokio::time::sleep(Duration::from_millis(200)).await;
                             break;
                         }
                     }
                     Err(_) => {
-                        tracing::warn!("challenge verify failed: {machine_id}");
+                        // machine_id 对端可控，日志过滤后再打
+                        tracing::warn!(
+                            "challenge verify failed: {}",
+                            exvia_proto::strip_control(&machine_id)
+                        );
                         break;
                     }
                 }
@@ -284,7 +321,10 @@ pub async fn handle_agent(
             (AgentToRelay::Heartbeat { .. }, _) => {
                 if let Some(h) = &my_handle {
                     h.last_seen.store(state::now_secs(), Ordering::Relaxed);
-                    state.touch_machine(&h.machine_id);
+                    // DB 写挪到阻塞线程池：sqlite 锁争用时不占住控制循环
+                    let st = state.clone();
+                    let mid = h.machine_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || st.touch_machine(&mid)).await;
                 }
             }
             (AgentToRelay::SessionAccept { sid }, _) => {
@@ -386,4 +426,125 @@ async fn register_agent(
     }
     tracing::info!("machine online: {hostname} ({machine_id})");
     handle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::State;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use crate::state::RelayState;
+
+    type WsClient = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    /// 起一个只挂 agent WS 路由的最小 relay，handle_agent 走真实 axum 升级路径。
+    async fn spawn_agent_relay() -> String {
+        let st: SharedState =
+            std::sync::Arc::new(RelayState::in_memory().expect("in-memory relay state"));
+        let app = axum::Router::new()
+            .route(
+                "/agent",
+                axum::routing::get(
+                    |upgrade: axum::extract::ws::WebSocketUpgrade,
+                     State(st): State<SharedState>| async move {
+                        let guard = st
+                            .acquire_unauth("127.0.0.1".parse().expect("literal ip"))
+                            .expect("test relay has unauth capacity");
+                        upgrade.on_upgrade(move |ws| handle_agent(ws, st, guard))
+                    },
+                ),
+            )
+            .with_state(st);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("ws://{addr}/agent")
+    }
+
+    async fn connect(url: &str) -> WsClient {
+        let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        ws
+    }
+
+    /// 控制面 JSON 走 WS Text 帧；Binary 帧是 yamux 流量，读到 Text 为止。
+    async fn next_text(ws: &mut WsClient) -> String {
+        loop {
+            let msg = ws
+                .next()
+                .await
+                .expect("connection closed before a text frame arrived")
+                .expect("ws read failed");
+            if let Message::Text(t) = msg {
+                return t.to_string();
+            }
+        }
+    }
+
+    /// 断言连接随后被服务端拆除（原因帧发出之后才断）。
+    async fn assert_closed(ws: &mut WsClient) {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .expect("server must close within timeout");
+        match next {
+            None | Some(Ok(Message::Close(_))) | Some(Err(_)) => {}
+            Some(Ok(other)) => panic!("expected close, got: {other:?}"),
+        }
+    }
+
+    async fn send_hello(ws: &mut WsClient, machine_id: &str) {
+        ws.send(Message::text(
+            serde_json::json!({
+                "type": "hello",
+                "machine_id": machine_id,
+                "version": exvia_proto::PROTOCOL_VERSION,
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    }
+
+    /// 未知机器走完挑战流程后：断开前先收到 RegisterErr 说明原因，再拆除连接。
+    #[tokio::test]
+    async fn unknown_machine_gets_register_err_before_disconnect() {
+        let url = spawn_agent_relay().await;
+        let mut ws = connect(&url).await;
+        send_hello(&mut ws, "ghost-machine").await;
+        let challenge = next_text(&mut ws).await;
+        assert!(
+            challenge.contains("challenge"),
+            "expected challenge, got: {challenge}"
+        );
+        ws.send(Message::text(r#"{"type":"challenge_reply","sig":"bogus"}"#))
+            .await
+            .unwrap();
+        let reply = next_text(&mut ws).await;
+        assert!(
+            reply.contains("register_err") && reply.contains("machine unknown on this relay"),
+            "expected register_err with reason, got: {reply}"
+        );
+        assert_closed(&mut ws).await;
+    }
+
+    /// 解析失败的帧被忽略而不是踢掉连接：垃圾帧之后握手照常继续（滚动升级场景）。
+    #[tokio::test]
+    async fn parse_failure_frame_is_ignored_not_disconnecting() {
+        let url = spawn_agent_relay().await;
+        let mut ws = connect(&url).await;
+        ws.send(Message::text(r#"{"type":"no_such_variant"}"#))
+            .await
+            .unwrap();
+        send_hello(&mut ws, "ghost-machine").await;
+        let challenge = next_text(&mut ws).await;
+        assert!(
+            challenge.contains("challenge"),
+            "connection should survive a parse failure and answer hello, got: {challenge}"
+        );
+    }
 }

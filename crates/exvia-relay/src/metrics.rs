@@ -15,6 +15,7 @@
 //! `--metrics-token` 保留为回环之上的可选加固。
 
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -77,8 +78,18 @@ pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> anyhow::Re
     Ok(())
 }
 
-async fn healthz() -> &'static str {
-    "ok"
+async fn healthz(State(st): State<MetricsState>) -> (StatusCode, &'static str) {
+    health_response(st.relay.health())
+}
+
+/// 健康映射：DB 探测失败即 503 degraded，让采集器/看门狗把实例摘出，
+/// 而不是挂着"200 ok"装健康。
+fn health_response(healthy: bool) -> (StatusCode, &'static str) {
+    if healthy {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "degraded")
+    }
 }
 
 async fn metrics(State(st): State<MetricsState>, headers: HeaderMap) -> impl IntoResponse {
@@ -114,8 +125,14 @@ fn render(st: &MetricsState) -> String {
     let sessions = st.relay.lock_session_closers().len();
     let reverse_streams: usize = st.relay.lock_reverse().values().map(|e| e.active).sum();
     let uptime = now_secs().saturating_sub(st.started_at);
+    let c = &st.relay.counters;
+    let (login_failures, denied, sessions_total) = (
+        c.login_failures_total.load(Ordering::Relaxed),
+        c.denied_total.load(Ordering::Relaxed),
+        c.sessions_total.load(Ordering::Relaxed),
+    );
 
-    let mut out = String::with_capacity(512);
+    let mut out = String::with_capacity(1024);
     out.push_str("# HELP exvia_up relay is serving\n# TYPE exvia_up gauge\n");
     out.push_str("exvia_up 1\n");
     out.push_str("# HELP exvia_uptime_seconds seconds since the relay started\n# TYPE exvia_uptime_seconds counter\n");
@@ -130,6 +147,12 @@ fn render(st: &MetricsState) -> String {
     out.push_str(&format!("exvia_sessions_pending {pending}\n"));
     out.push_str("# HELP exvia_reverse_streams open reverse-forward streams\n# TYPE exvia_reverse_streams gauge\n");
     out.push_str(&format!("exvia_reverse_streams {reverse_streams}\n"));
+    out.push_str("# HELP exvia_login_failures_total failed logins since start\n# TYPE exvia_login_failures_total counter\n");
+    out.push_str(&format!("exvia_login_failures_total {login_failures}\n"));
+    out.push_str("# HELP exvia_denied_total denied session setups since start\n# TYPE exvia_denied_total counter\n");
+    out.push_str(&format!("exvia_denied_total {denied}\n"));
+    out.push_str("# HELP exvia_sessions_total sessions established since start\n# TYPE exvia_sessions_total counter\n");
+    out.push_str(&format!("exvia_sessions_total {sessions_total}\n"));
     out.push_str("# HELP exvia_build_info relay build metadata\n# TYPE exvia_build_info gauge\n");
     out.push_str(&format!(
         "exvia_build_info{{version=\"{}\"}} 1\n",
@@ -179,5 +202,64 @@ mod tests {
         assert!(body.contains("exvia_machines_online 0"));
         assert!(body.contains("exvia_sessions_active 0"));
         assert!(body.contains("exvia_build_info{version=\"0.1.0\"} 1"));
+        // 计数器初始为 0，且以 counter 类型暴露
+        assert!(body.contains("exvia_login_failures_total 0"));
+        assert!(body.contains("exvia_denied_total 0"));
+        assert!(body.contains("exvia_sessions_total 0"));
+        assert!(body.contains("# TYPE exvia_login_failures_total counter"));
+        assert!(body.contains("# TYPE exvia_denied_total counter"));
+        assert!(body.contains("# TYPE exvia_sessions_total counter"));
+    }
+
+    #[test]
+    fn render_reflects_counter_increments() {
+        let st = crate::state::SharedState::new(
+            crate::state::RelayState::open(std::path::Path::new(":memory:")).unwrap(),
+        );
+        st.register_login_fail("u1");
+        let _ctl = st
+            .register_session(1, "u".into(), "m1".into(), "Pty".into(), 1)
+            .unwrap();
+        // 生产上仅 session_fail 收尾走 drop_pending，这里借它凑一次 denied
+        st.drop_pending(1);
+        let m = MetricsState {
+            relay: st,
+            token: None,
+            started_at: now_secs(),
+            version: "0.1.0",
+        };
+        let body = render(&m);
+        assert!(body.contains("exvia_login_failures_total 1"));
+        assert!(body.contains("exvia_denied_total 1"));
+        assert!(body.contains("exvia_sessions_total 1"));
+    }
+
+    #[tokio::test]
+    async fn healthz_reports_ok_on_live_db() {
+        let st = crate::state::SharedState::new(
+            crate::state::RelayState::open(std::path::Path::new(":memory:")).unwrap(),
+        );
+        let m = MetricsState {
+            relay: st,
+            token: None,
+            started_at: now_secs(),
+            version: "0.1.0",
+        };
+        let (code, body) = healthz(State(m)).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body, "ok");
+    }
+
+    #[test]
+    fn healthz_degrades_when_db_probe_fails() {
+        let (code, body) = health_response(false);
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, "degraded");
+        let (code, body) = health_response(true);
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body, "ok");
+        // 不注入真实 DB 故障的原因：workspace 的 rusqlite 未启用 hooks（无法设
+        // authorizer/progress handler 破坏连接），而 SELECT 1 不触页数据，改坏
+        // 文件或表都无法让它在存活的连接上失败——只能把映射单独提出覆盖。
     }
 }

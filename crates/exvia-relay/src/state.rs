@@ -25,8 +25,8 @@ use exvia_proto::msgs::MachineInfo;
 
 pub type SharedState = Arc<RelayState>;
 
-/// 注册令牌列表行：(id, label, created_at, used_at)。
-pub type TokenRow = (i64, Option<String>, i64, Option<i64>);
+/// 注册令牌列表行：(id, label, created_at, used_at, expires_at)。
+pub type TokenRow = (i64, Option<String>, i64, Option<i64>, Option<i64>);
 /// 审计行：(ts, username, machine_id, kind, bytes_up, bytes_down, duration_ms)。
 pub type AuditRow = (i64, Option<String>, Option<String>, String, i64, i64, i64);
 /// 待决会话表：sid → (建立结果应答通道, 所属机器)。
@@ -157,6 +157,18 @@ impl Drop for UnauthConnGuard {
     }
 }
 
+/// 累计型业务计数器：进程生命周期内只增不减，经 /metrics 以 counter 暴露。
+/// 挂在 RelayState 上让 state 方法内部自增，调用点零接线。
+#[derive(Default)]
+pub struct Counters {
+    /// 登录失败总次数（60s 限速滑窗之外的长期视角）。
+    pub login_failures_total: AtomicU64,
+    /// 被拒会话建立总次数（session_fail 收尾路径）。
+    pub denied_total: AtomicU64,
+    /// 会话建立成功总次数。
+    pub sessions_total: AtomicU64,
+}
+
 pub struct RelayState {
     db: Mutex<Connection>,
     pub agents: Mutex<HashMap<String, Arc<AgentConn>>>,
@@ -172,14 +184,20 @@ pub struct RelayState {
     session_closers: Mutex<HashMap<u64, SessionEntry>>,
     /// CLI 连接代号发号器（连接级清理的分组键）。
     next_conn_id: AtomicU64,
+    /// touch_machine 落库节流：machine_id → 上次落库的 unix 秒（见 touch_machine）。
+    touch_flush: Mutex<HashMap<String, i64>>,
+    /// 累计计数器（见 Counters）。
+    pub counters: Counters,
 }
 
 impl RelayState {
     pub fn open(db_path: &std::path::Path) -> rusqlite::Result<Self> {
         let db = Connection::open(db_path)?;
+        // busy_timeout 必须是打开后的第一句：建表/迁移本身就可能撞别的进程的锁，
+        // 放在迁移之后等于白设；失败直接拒启，不能静默忽略后带病运行。
+        db.execute_batch("PRAGMA busy_timeout = 5000;")?;
         db.execute_batch("PRAGMA journal_mode = WAL;")?;
         Self::init_schema(&db)?;
-        db.execute_batch("PRAGMA busy_timeout = 5000;").ok();
         Ok(Self::from_conn(db))
     }
 
@@ -203,7 +221,8 @@ impl RelayState {
                 token_hash TEXT NOT NULL UNIQUE,
                 label      TEXT,
                 created_at INTEGER NOT NULL,
-                used_at    INTEGER
+                used_at    INTEGER,
+                expires_at INTEGER
              );
              CREATE TABLE IF NOT EXISTS admin (
                 id         INTEGER PRIMARY KEY CHECK (id = 1),
@@ -261,6 +280,12 @@ impl RelayState {
                 return Err(e);
             }
         }
+        // 旧库迁移：tokens.expires_at。NULL = 永不过期，存量令牌不追溯。
+        if let Err(e) = db.execute_batch("ALTER TABLE tokens ADD COLUMN expires_at INTEGER;") {
+            if !e.to_string().contains("duplicate column") {
+                return Err(e);
+            }
+        }
         Ok(())
     }
 
@@ -274,6 +299,8 @@ impl RelayState {
             unauth: Arc::new(UnauthConns::default()),
             session_closers: Mutex::new(HashMap::new()),
             next_conn_id: AtomicU64::new(1),
+            touch_flush: Mutex::new(HashMap::new()),
+            counters: Counters::default(),
         }
     }
 
@@ -316,7 +343,13 @@ impl RelayState {
     pub fn lock_login_fails(&self) -> MutexGuard<'_, HashMap<String, Vec<std::time::Instant>>> {
         self.login_fails
             .lock()
-            .unwrap_or_else(|_| Self::bail_poisoned())
+            .unwrap_or_else(|_| RelayState::bail_poisoned())
+    }
+
+    fn lock_touch_flush(&self) -> MutexGuard<'_, HashMap<String, i64>> {
+        self.touch_flush
+            .lock()
+            .unwrap_or_else(|_| RelayState::bail_poisoned())
     }
 
     // ---- 未认证连接配额 ----
@@ -395,6 +428,7 @@ impl RelayState {
                 cancel,
             },
         );
+        self.counters.sessions_total.fetch_add(1, Ordering::Relaxed);
         Some(cancel_rx)
     }
 
@@ -525,21 +559,34 @@ impl RelayState {
         Some(now_secs().saturating_sub(created as u64))
     }
 
-    pub fn create_token(&self, label: Option<&str>) -> anyhow::Result<String> {
+    /// 新注册令牌。`ttl_minutes == 0` 表示永不过期（仅供显式要求，CLI 帮助里已注明
+    /// 不推荐）；默认 30 分钟，对齐 Teleport join token 思路：注册凭据是短命物资，
+    /// 泄露后自动失效，无需等运维手动吊销。
+    pub fn create_token(&self, label: Option<&str>, ttl_minutes: u64) -> anyhow::Result<String> {
         let token = format!("exvia_reg_{}", rand_b64(24));
+        // u64 分钟换算成秒可能超出 i64：先在 u64 饱和，再钳到 i64 上界
+        let expires_at = if ttl_minutes == 0 {
+            None
+        } else {
+            let secs = ttl_minutes.saturating_mul(60).min(i64::MAX as u64);
+            Some(now_secs().saturating_add(secs) as i64)
+        };
         let db = self.lock_db();
         db.execute(
-            "INSERT INTO tokens (token_hash, label, created_at) VALUES (?1, ?2, ?3)",
-            rusqlite::params![sha256_hex(token.as_bytes()), label, now_secs() as i64],
+            "INSERT INTO tokens (token_hash, label, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![sha256_hex(token.as_bytes()), label, now_secs() as i64, expires_at],
         )?;
         Ok(token)
     }
 
     pub fn list_tokens(&self) -> anyhow::Result<Vec<TokenRow>> {
         let db = self.lock_db();
-        let mut st = db.prepare("SELECT id, label, created_at, used_at FROM tokens ORDER BY id")?;
+        let mut st = db
+            .prepare("SELECT id, label, created_at, used_at, expires_at FROM tokens ORDER BY id")?;
         let rows = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -550,13 +597,18 @@ impl RelayState {
         Ok(n > 0)
     }
 
-    /// 校验并核销一次性注册令牌。
+    /// 校验并核销一次性注册令牌。不存在、已用、已过期一律 Ok(false)：
+    /// 三种失败共用同一个外部文案（agent 侧 enrollment token invalid），不泄露差异。
+    /// 过期判定并入同一条条件 UPDATE，核销与判定原子完成。
     pub fn use_register_token(&self, token: &str) -> anyhow::Result<bool> {
         let db = self.lock_db();
         let hash = sha256_hex(token.as_bytes());
+        let now = now_secs() as i64;
         let n = db.execute(
-            "UPDATE tokens SET used_at = ?2 WHERE token_hash = ?1 AND used_at IS NULL",
-            rusqlite::params![hash, now_secs() as i64],
+            "UPDATE tokens SET used_at = ?2
+             WHERE token_hash = ?1 AND used_at IS NULL
+               AND (expires_at IS NULL OR expires_at > ?2)",
+            rusqlite::params![hash, now],
         )?;
         Ok(n > 0)
     }
@@ -615,7 +667,25 @@ impl RelayState {
         );
     }
 
+    /// 心跳落库节流窗口：agent 心跳 20-55s 一次，逐帧 UPDATE 没有意义，
+    /// 30s 内的重复心跳只刷内存 last_seen，DB 写按窗口合并。
+    const TOUCH_FLUSH_SECS: i64 = 30;
+
+    /// 心跳刷新 last_seen：内存节流戳按机器记录，距上次落库不足窗口则跳过 DB 写。
+    /// 在线与否由内存 last_seen（AgentConn）表达，落库只服务于离线后的"最后可见"查询；
+    /// 机器删除后残留的节流戳最多把重注册后的首次落库推迟一个窗口，无需清理。
     pub fn touch_machine(&self, machine_id: &str) {
+        {
+            let mut flush = self.lock_touch_flush();
+            let now = now_secs() as i64;
+            if flush
+                .get(machine_id)
+                .is_some_and(|t| now - *t < Self::TOUCH_FLUSH_SECS)
+            {
+                return;
+            }
+            flush.insert(machine_id.to_string(), now);
+        }
         let db = self.lock_db();
         let _ = db.execute(
             "UPDATE machines SET last_seen = ?1 WHERE machine_id = ?2",
@@ -814,6 +884,14 @@ impl RelayState {
         if s > 0 {
             tracing::info!("session token cleanup: removed {s} expired rows");
         }
+        // 过期注册令牌一并清扫（expires_at IS NULL = 永不过期，保留）
+        let t = db.execute(
+            "DELETE FROM tokens WHERE expires_at IS NOT NULL AND expires_at < ?1",
+            [now_secs() as i64],
+        )?;
+        if t > 0 {
+            tracing::info!("expired enrollment token cleanup: removed {t} rows");
+        }
         let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
     }
@@ -826,6 +904,12 @@ impl RelayState {
         {
             tracing::warn!("WAL checkpoint failed: {e}");
         }
+    }
+
+    /// /healthz 探活：连接能执行最简查询即视为健康。锁毒化走 bail_poisoned 退出，
+    /// 不会把挂死状态误报成健康。
+    pub fn health(&self) -> bool {
+        self.lock_db().query_row("SELECT 1", [], |_| Ok(())).is_ok()
     }
 
     /// 签发会话令牌（7 天有效）。CLI 只落盘令牌，不落盘明文密码。
@@ -884,6 +968,9 @@ impl RelayState {
     /// 全局桶让"换用户名就清零"的绕过失效；空桶清扫防未认证连接撑大内存。
     pub fn register_login_fail(&self, key: &str) -> usize {
         const GLOBAL: &str = "__global__";
+        self.counters
+            .login_failures_total
+            .fetch_add(1, Ordering::Relaxed);
         let mut fails = self.lock_login_fails();
         let now = std::time::Instant::now();
         prune_buckets(&mut fails, now);
@@ -1100,6 +1187,10 @@ impl RelayState {
     }
 
     pub fn drop_pending(&self, sid: u64) {
+        // 生产代码里目前仅 session_fail（cli_conn.rs）调用本方法，借它给 denied
+        // 计数，避免为一个自增去碰 cli_conn.rs。ponytail: 若未来新增其它调用点
+        // （如超时清扫），计数语义会变宽，需挪回 session_fail 显式路径。
+        self.counters.denied_total.fetch_add(1, Ordering::Relaxed);
         self.lock_pending().remove(&sid);
     }
 
@@ -1609,6 +1700,42 @@ mod tests {
         assert_eq!(audits[0].3, "shell");
     }
 
+    /// 心跳落库节流：窗口内第二次 touch 只刷内存戳、不落库，窗口外恢复。
+    #[test]
+    fn touch_machine_throttles_db_writes_within_window() {
+        let s = st();
+        s.upsert_machine("mid", "pk", "xpk", "host", "linux", "arm64", "v0.1.0")
+            .unwrap();
+        let last_seen = || -> i64 {
+            s.lock_db()
+                .query_row(
+                    "SELECT last_seen FROM machines WHERE machine_id = 'mid'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        s.touch_machine("mid"); // 首次：落库
+        assert_ne!(last_seen(), 0);
+        // 窗口内第二次：跳过落库（先把 DB 值清零，观察是否被写回）
+        s.lock_db()
+            .execute(
+                "UPDATE machines SET last_seen = 0 WHERE machine_id = 'mid'",
+                [],
+            )
+            .unwrap();
+        s.touch_machine("mid");
+        assert_eq!(last_seen(), 0, "窗口内的 touch 不应落库");
+        // 把节流戳拨回窗口外：恢复落库
+        {
+            let mut flush = s.lock_touch_flush();
+            let t = flush.get_mut("mid").unwrap();
+            *t -= RelayState::TOUCH_FLUSH_SECS + 1;
+        }
+        s.touch_machine("mid");
+        assert_ne!(last_seen(), 0, "窗口外的 touch 应落库");
+    }
+
     #[test]
     fn user_del_cascades_auth_and_sessions() {
         let s = st();
@@ -1839,8 +1966,8 @@ mod tests {
         insert_user_raw(&s, "u", "x", "");
         s.auth_grant("u", "m1").unwrap();
         s.auth_grant("u", "m2").unwrap();
-        let used_tok = s.create_token(Some("used")).unwrap();
-        s.create_token(Some("fresh")).unwrap();
+        let used_tok = s.create_token(Some("used"), 30).unwrap();
+        s.create_token(Some("fresh"), 30).unwrap();
         assert!(s.use_register_token(&used_tok).unwrap());
         // 审计：昨天 1 行、今天 2 行
         {
@@ -1932,5 +2059,124 @@ mod tests {
             .execute("INSERT INTO admin (id, token_hash) VALUES (1, 'x')", [])
             .unwrap();
         assert_eq!(s.admin_token_age_secs(), None);
+    }
+
+    #[test]
+    fn old_db_gains_tokens_expires_at_column() {
+        // 模拟旧库：tokens 表没有 expires_at
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token_hash TEXT NOT NULL UNIQUE,
+                label TEXT,
+                created_at INTEGER NOT NULL,
+                used_at INTEGER
+             );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO tokens (token_hash, label, created_at) VALUES (?1, NULL, 0)",
+            rusqlite::params![sha256_hex(b"legacy")],
+        )
+        .unwrap();
+        RelayState::init_schema(&db).expect("migration must not fail on an old schema");
+        let has_col = db
+            .prepare("PRAGMA table_info(tokens)")
+            .and_then(|mut s| {
+                s.query_map([], |r| r.get::<_, String>(1))
+                    .map(|rows| rows.filter_map(|x| x.ok()).any(|c| c == "expires_at"))
+            })
+            .unwrap();
+        assert!(has_col, "expires_at should be added to legacy tokens table");
+        // 存量令牌不追溯：expires_at 为 NULL，仍可核销
+        let s = RelayState::from_conn(db);
+        assert!(s.use_register_token("legacy").unwrap());
+    }
+
+    #[test]
+    fn register_token_expiry_rejected_same_as_used_or_missing() {
+        let s = st();
+        let fresh = s.create_token(Some("fresh"), 30).unwrap();
+        let stale = s.create_token(Some("stale"), 30).unwrap();
+        let eternal = s.create_token(Some("eternal"), 0).unwrap();
+        // 新令牌带未来过期时间；ttl=0 落库为 NULL（永不过期）
+        let exp: i64 = s
+            .lock_db()
+            .query_row(
+                "SELECT expires_at FROM tokens WHERE token_hash = ?1",
+                [sha256_hex(fresh.as_bytes())],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(exp > now_secs() as i64);
+        let eternal_exp: Option<i64> = s
+            .lock_db()
+            .query_row(
+                "SELECT expires_at FROM tokens WHERE token_hash = ?1",
+                [sha256_hex(eternal.as_bytes())],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(eternal_exp, None);
+        // 把 stale 改成已过期，三种失败同形：都是 Ok(false)，外部文案无从区分
+        s.lock_db()
+            .execute(
+                "UPDATE tokens SET expires_at = 1 WHERE token_hash = ?1",
+                [sha256_hex(stale.as_bytes())],
+            )
+            .unwrap();
+        assert!(!s.use_register_token("no-such-token").unwrap());
+        assert!(!s.use_register_token(&stale).unwrap());
+        assert!(!s.use_register_token(&stale).unwrap()); // 不核销，可反复拒
+        assert!(s.use_register_token(&fresh).unwrap());
+        assert!(s.use_register_token(&eternal).unwrap());
+    }
+
+    #[test]
+    fn maintenance_purges_expired_enrollment_tokens() {
+        let s = st();
+        let alive = s.create_token(Some("alive"), 30).unwrap();
+        let expired = s.create_token(Some("dead"), 30).unwrap();
+        let eternal = s.create_token(Some("eternal"), 0).unwrap();
+        s.lock_db()
+            .execute(
+                "UPDATE tokens SET expires_at = 1 WHERE token_hash = ?1",
+                [sha256_hex(expired.as_bytes())],
+            )
+            .unwrap();
+        s.maintenance(None).unwrap();
+        // 只删过期行；永不过期（NULL）与未过期的保留
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM tokens"), 2);
+        assert!(s.use_register_token(&alive).unwrap());
+        assert!(s.use_register_token(&eternal).unwrap());
+        // 行已删，与"不存在"同形
+        assert!(!s.use_register_token(&expired).unwrap());
+    }
+
+    #[test]
+    fn health_probes_db_connection() {
+        let s = st();
+        assert!(s.health());
+    }
+
+    #[test]
+    fn counters_track_login_fail_denied_and_sessions() {
+        let s = st();
+        assert_eq!(s.counters.login_failures_total.load(Ordering::Relaxed), 0);
+        s.register_login_fail("u1");
+        s.register_login_fail("u2");
+        assert_eq!(s.counters.login_failures_total.load(Ordering::Relaxed), 2);
+        let _ctl = s
+            .register_session(1, "u".into(), "m1".into(), "Pty".into(), 1)
+            .unwrap();
+        // 撞号拒绝不计成功数
+        assert!(s
+            .register_session(1, "u".into(), "m1".into(), "Pty".into(), 2)
+            .is_none());
+        assert_eq!(s.counters.sessions_total.load(Ordering::Relaxed), 1);
+        // drop_pending 生产上仅 session_fail 走这里
+        s.drop_pending(1);
+        assert_eq!(s.counters.denied_total.load(Ordering::Relaxed), 1);
     }
 }

@@ -23,6 +23,19 @@ use crate::state::{send_json, CliConn, SharedState};
 
 const SESSION_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// argon2 限并发闸门：口令校验一次约 19MiB、2 轮，未认证连接就能触发；
+/// 限到 4 个并发，恶意并发口令请求只会排队，不会吃光 worker 线程。
+static ARGON2_GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+
+/// 攻击者可控的登录字段进审计/失败桶前先截断：挡住单条 1MiB 输入整行入库；
+/// 按 char 边界切，避免多字节字符被拦腰断开。
+fn trunc64(s: &str) -> &str {
+    match s.char_indices().nth(64) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
 /// 已认证 CLI 连接的空闲上限：任何入站帧都续期（含 CliHeartbeat，无业务帧时
 /// 由 CLI 每 30s 发一帧保活）。与 agent 心跳判定（agent_conn.rs 90s）同节奏；
 /// 测试编译时换成短时长（见下方 cfg(test)），避免单测等真实窗口。
@@ -140,23 +153,26 @@ pub async fn handle_cli(
                 // CLI 也上报版本，不兼容直接拒绝；旧版不上报则放行，由 agent 侧验签兜底。
                 if let Some(v) = version.as_deref() {
                     if !exvia_proto::version_compatible(v, exvia_proto::PROTOCOL_VERSION) {
-                        state.audit_write(user.as_deref(), None, "denied/version", 0, 0, 0);
-                        if !reply_unauth(
+                        // 热路径 DB 写挪阻塞线程池，控制循环不被 sqlite 锁卡住（下同）
+                        let st = state.clone();
+                        let u = user.as_deref().map(trunc64).map(str::to_string);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            st.audit_write(u.as_deref(), None, "denied/version", 0, 0, 0)
+                        })
+                        .await;
+                        // 拒绝原因在登录期限约束下送出后即断开：留着未认证连接只会反复刷审计。
+                        reply_unauth(
                             &outgoing_tx,
                             &RelayToCli::LoginErr {
                                 reason: exvia_proto::version_mismatch_hint("cli", v),
                             },
                             auth_deadline,
                         )
-                        .await
-                        {
-                            break;
-                        }
-                        // 版本被拒同样保持连接：排队后立刻断开会把拒绝原因丢掉（与登录失败同理）。
-                        continue;
+                        .await;
+                        break;
                     }
                 }
-                let authed = match token.as_deref() {
+                let token_hit = match token.as_deref() {
                     // 会话令牌（用户/密码登录后签发）；留下原令牌供 Logout 精确吊销
                     Some(t) if t.starts_with("exvia_sess_") => state
                         .check_session_token(t)
@@ -166,19 +182,33 @@ pub async fn handle_cli(
                         .check_admin_token(t)
                         .then(|| ("admin".to_string(), "admin".to_string(), None)),
                     _ => None,
-                }
-                .or_else(|| {
-                    // 用户名/密码：验证后签发会话令牌
-                    match (user.as_deref(), pass.as_deref()) {
-                        (Some(u), Some(p)) => state.check_user(u, p).and_then(|role| {
-                            state
-                                .issue_session_token(u, &role)
+                };
+                // 令牌没命中再试用户名/密码：验证后签发会话令牌。argon2 是 CPU 密集活，
+                // 排队进闸门并挪到阻塞线程池执行，避免未认证连接占住 worker 线程；
+                // 查无此人也走 check_user 内部的 dummy 校验，时序不泄露用户存在性。
+                let authed = if let Some(a) = token_hit {
+                    Some(a)
+                } else if let (Some(u), Some(p)) = (user.as_deref(), pass.as_deref()) {
+                    let _permit = ARGON2_GATE
+                        .get_or_init(|| tokio::sync::Semaphore::new(4))
+                        .acquire()
+                        .await
+                        .expect("semaphore is never closed");
+                    let st = state.clone();
+                    let u = u.to_string();
+                    let p = p.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        st.check_user(&u, &p).and_then(|role| {
+                            st.issue_session_token(&u, &role)
                                 .ok()
                                 .map(|t| (u.to_string(), role, Some(t)))
-                        }),
-                        _ => None,
-                    }
-                });
+                        })
+                    })
+                    .await
+                    .expect("argon2 task must not panic")
+                } else {
+                    None
+                };
                 tracing::debug!("cli auth resolved ok={}", authed.is_some());
                 match authed {
                     Some((username, role, session_token)) => {
@@ -215,13 +245,19 @@ pub async fn handle_cli(
                     }
                     None => {
                         // 失败限速：按尝试用户名分桶，60s 窗口内第 n 次失败延迟 n 秒（封顶 5s）
-                        let key = user
-                            .clone()
-                            .unwrap_or_else(|| token.clone().unwrap_or_default());
+                        let key = trunc64(
+                            user.as_deref()
+                                .unwrap_or_else(|| token.as_deref().unwrap_or_default()),
+                        )
+                        .to_string();
                         let fails = state.register_login_fail(&key);
                         let delay = fails.min(5) as u64;
                         tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-                        state.audit_write(Some(key.as_str()), None, "denied/login", 0, 0, 0);
+                        let st = state.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            st.audit_write(Some(&key), None, "denied/login", 0, 0, 0)
+                        })
+                        .await;
                         if !reply_unauth(
                             &outgoing_tx,
                             &RelayToCli::LoginErr {
@@ -312,14 +348,12 @@ pub async fn handle_cli(
                 let is_admin = cli_conn.role == "admin";
                 if state.close_session_owned(sid, &cli_conn.username, is_admin) {
                     tracing::info!("user {} closed session sid={sid}", cli_conn.username);
-                    state.audit_write(
-                        Some(&cli_conn.username),
-                        None,
-                        "session/closed_by_user",
-                        0,
-                        0,
-                        0,
-                    );
+                    let st = state.clone();
+                    let uname = cli_conn.username.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        st.audit_write(Some(&uname), None, "session/closed_by_user", 0, 0, 0)
+                    })
+                    .await;
                 }
                 send_json(&outgoing_tx, &RelayToCli::SessionClosed { sid }).await;
             }
@@ -362,15 +396,15 @@ async fn session_fail(
     reason: String,
 ) {
     tracing::info!("session setup failed sid={sid}: {reason}");
-    // 被拒会话同样留痕（审计里拒绝事件最有价值）
-    state.audit_write(
-        Some(audit_user),
-        Some(machine_id),
-        &format!("denied/{kind:?}"),
-        0,
-        0,
-        0,
-    );
+    // 被拒会话同样留痕（审计里拒绝事件最有价值）；DB 写挪阻塞线程池
+    let st = state.clone();
+    let audit_user = audit_user.to_string();
+    let machine = machine_id.to_string();
+    let kind_label = format!("denied/{kind:?}");
+    let _ = tokio::task::spawn_blocking(move || {
+        st.audit_write(Some(&audit_user), Some(&machine), &kind_label, 0, 0, 0)
+    })
+    .await;
     send_json(
         &cli.control_tx,
         &exvia_proto::msgs::RelayToCli::SessionFailed { sid, reason },
@@ -655,14 +689,19 @@ fn spawn_bridge(
             }
         };
         teardown();
-        st2.audit_write(
-            Some(&owner),
-            Some(&audit_machine),
-            &audit_kind,
-            up_b,
-            down_b,
-            started.elapsed().as_millis() as u64,
-        );
+        // 会话收尾的审计写挪阻塞线程池，桥接收尾不被 sqlite 锁卡住
+        let kind = audit_kind.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            st2.audit_write(
+                Some(&owner),
+                Some(&audit_machine),
+                &kind,
+                up_b,
+                down_b,
+                started.elapsed().as_millis() as u64,
+            )
+        })
+        .await;
         tracing::debug!("bridge done sid={sid} kind={audit_kind} up={up_b}B down={down_b}B");
     });
 }

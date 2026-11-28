@@ -48,7 +48,7 @@
 %endif
 
 Name:           exvia
-Version:        0.1.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Remote operations tool for outbound-restricted networks (relay + agent + cli)
 License:        MulanPSL-2.0
@@ -135,6 +135,16 @@ install -Dpm644 exvia.fish %{buildroot}%{_datadir}/fish/vendor_completions.d/exv
 %{_bindir}/exvia-relay
 
 %changelog
+* Sat Nov 28 2026 Jia Chao <jiachao2130@126.com> - 0.2.0-1
+- Security and robustness release: CLI first-contact confirmation,
+  two-tier trusted-key allowlist, expiring enrollment tokens, stdin
+  forwarding for exec, noise record-header fix, PTY stall and DB
+  hot-path fixes, graceful shutdown, metrics counters and db-aware
+  healthz, CI with e2e and audit gates, checksummed release artifacts.
+- Upgrade notes: scripts must anchor unknown agents (exvia known add)
+  or set EXVIA_ACCEPT_FIRST_SEEN=1; trust-added keys are operation
+  keys unless --admin; new enrollment tokens expire after 30 minutes.
+
 * Wed Nov 11 2026 Jia Chao <jiachao2130@126.com> - 0.1.0-1
 - Initial release: terminal / file transfer / port forwarding over an
   outbound-only relay, Noise end-to-end encryption, fingerprint pinning

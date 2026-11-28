@@ -3,6 +3,50 @@
 版本号在 `Cargo.toml` 的 `[workspace.package]`，三端共用。兼容窗口见
 `docs/operations.md`：major 相同、minor 相差不超过 1，且不低于 `MIN_COMPAT_MINOR`。
 
+## 0.2.0 — 安全与韧性集中加固
+
+升级注意（升次版本号的理由，升级后行为有变化）：
+
+- CLI 对没连过的机器默认拒绝首连：交互终端当场确认指纹；脚本用 `exvia known add`
+  带外锚定，或设 `EXVIA_ACCEPT_FIRST_SEEN=1`（等价旧的静默放行）。
+- trust 白名单分两级：enroll 钥是管理钥；`trust add` 新增的默认是操作钥（只能跑
+  会话），`trust add --admin` 提权。增删白名单要求管理钥发起，删掉最后一把管理钥
+  会被拒绝。旧格式文件迁移后全部视为管理钥，存量部署行为不变。
+- 新签发的 enroll 令牌默认 30 分钟过期（`--ttl-minutes` 可调，0 为不过期）；
+  存量令牌不受影响。
+- `exec` 开始转发本地 stdin（单目标；批量维持不转发），EOF 半关闭与 ssh 一致。
+- agent 生成的 systemd unit 改为 `Restart=on-failure`：被踢或版本不兼容退出后不再
+  被 3 秒拉起。
+
+安全与信任：
+
+- CLI 首连不再静默信任，中继无法借"介绍"冒充未连接过的机器。
+- Noise 记录头分片到达不再 panic（此前中继可对任意会话确定性触发，大流量传输下
+  诚实转发也会自然命中）。
+- 未认证连接无法再用超大登录字段灌爆审计表（截断 + 每连接一条 + 版本拒绝即断开）；
+  argon2 校验挪出 worker 线程并限并发。
+- 私钥与身份文件原子落盘（临时文件 + fsync + rename）；证书半套文件拒绝启动而非
+  静默重生成换指纹。
+- 协议消息增加未知取值兜底，滚动升级不再互相断连；中继删除机器后 agent 会收到
+  明确原因，不再无限盲目重连。
+- 白名单文件损坏拒绝启动；agent 会话日志记录命中的钥指纹、会话类型、用户与时长。
+- 展示边界统一过滤控制字符（`ls` 字段、错误原因、审计表格与导出）。
+
+韧性与运维：
+
+- agent：PTY 粘贴大文本不再卡死会话；SIGTERM/SIGINT 优雅收尾（exec 子进程组必死）；
+  建连 10s 超时 + TCP keepalive（半开链路约两分钟内被发现）；enroll 先预检身份路径
+  再核销令牌；心跳 20–55s 随机抖动。
+- relay：busy_timeout 前置并校验、心跳落库 30s 节流、每帧 DB 写挪到阻塞线程池。
+- cli：`forward` 的 -R 走独立队列，混用 -L/-R 不再互相抢流；建连 10s 超时。
+- 指标新增登录失败 / 会话被拒 / 会话总数计数器；`/healthz` 探测数据库，坏库回 503。
+- 工程：CI 跑 e2e 与 cargo audit、action 固定到 commit SHA、发布产物带 SHA256SUMS；
+  release 构建开 LTO 与溢出检查；依赖 time 0.3.55（RUSTSEC-2026-0009），
+  rustls-pemfile 迁出（axum-server 的传递依赖除外）。
+
+已知边界（新增）：旧 CLI 对新 agent 的 `exec` 转发大段 stdin 会被旧 agent 的流控
+窗口卡住（旧 agent 不读 exec 入站流），混跑窗口期避免该用法。
+
 ## 0.1.0 — 首个发布
 
 能力：

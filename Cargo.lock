@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "exvia-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "exvia-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "exvia-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -689,7 +689,7 @@ dependencies = [
 
 [[package]]
 name = "exvia-relay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "argon2",

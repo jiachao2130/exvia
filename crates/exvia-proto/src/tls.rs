@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ServerConfig};
+use rustls_pki_types::pem::PemObject as _;
 
 use crate::keys::fingerprint;
 use crate::Result;
@@ -120,23 +121,36 @@ pub fn load_or_create_cert(
     }
     let cert_path = data_dir.join("relay-cert.pem");
     let key_path = data_dir.join("relay-key.pem");
-    if cert_path.exists() && key_path.exists() {
-        let cert_pem = std::fs::read(&cert_path)?;
-        let key_pem = std::fs::read(&key_path)?;
-        let certs = rustls_pemfile::certs(&mut &cert_pem[..])
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        if certs.is_empty() {
-            anyhow::bail!("cert file empty: {}", cert_path.display());
+    // 半套文件（只有证书或只有私钥）多半是上次写盘被打断：静默重生成会换指纹，
+    // 把所有客户端踢下线，所以拒绝启动让运维先处理现场。
+    match (cert_path.exists(), key_path.exists()) {
+        (true, true) => {
+            let cert_pem = std::fs::read(&cert_path)?;
+            let key_pem = std::fs::read(&key_path)?;
+            let certs = CertificateDer::pem_slice_iter(&cert_pem)
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if certs.is_empty() {
+                anyhow::bail!("cert file empty: {}", cert_path.display());
+            }
+            let fp = fingerprint(&certs[0]);
+            let key = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
+                anyhow::anyhow!("private key file empty: {} ({e})", key_path.display())
+            })?;
+            return Ok(LoadedCert {
+                certs,
+                key,
+                fingerprint: fp,
+                meta: read_meta(data_dir),
+            });
         }
-        let fp = fingerprint(&certs[0]);
-        let key = rustls_pemfile::private_key(&mut &key_pem[..])?
-            .ok_or_else(|| anyhow::anyhow!("private key file empty: {}", key_path.display()))?;
-        return Ok(LoadedCert {
-            certs,
-            key,
-            fingerprint: fp,
-            meta: read_meta(data_dir),
-        });
+        (true, false) | (false, true) => anyhow::bail!(
+            "half-written cert material in {}: {} and {} must exist together; \
+             delete both to regenerate, or restore the missing file",
+            data_dir.display(),
+            cert_path.display(),
+            key_path.display()
+        ),
+        (false, false) => {}
     }
     std::fs::create_dir_all(data_dir)?;
     let key_pair = rcgen::KeyPair::generate()?;
@@ -336,5 +350,36 @@ mod tests {
         // 长度不对（差一位、空串）一律拒绝
         assert!(normalize_fingerprint(&hex[..63]).is_err());
         assert!(normalize_fingerprint("").is_err());
+    }
+
+    /// 证书与私钥只剩其一时拒绝启动，不得静默重生成换指纹。
+    #[test]
+    fn half_written_cert_material_refuses_to_start() {
+        let dir = std::env::temp_dir().join(format!("exvia-tls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("relay-cert.pem");
+        let key = dir.join("relay-key.pem");
+        std::fs::write(
+            &cert,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let err = match load_or_create_cert(&dir, "probe", 365) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("half-written cert must refuse to start"),
+        };
+        assert!(err.contains("half-written"), "{err}");
+        std::fs::remove_file(&cert).unwrap();
+        std::fs::write(
+            &key,
+            "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let err = match load_or_create_cert(&dir, "probe", 365) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("half-written key must refuse to start"),
+        };
+        assert!(err.contains("half-written"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

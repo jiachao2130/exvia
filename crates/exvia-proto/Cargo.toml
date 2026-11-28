@@ -18,7 +18,7 @@ tracing = { workspace = true }
 
 tokio-tungstenite = { workspace = true }
 rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
+rustls-pki-types = { workspace = true }
 rcgen = { workspace = true }
 time = { workspace = true }
 

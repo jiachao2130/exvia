@@ -89,6 +89,10 @@ pub struct SessionParams {
     /// 待增删的 CLI ed25519 公钥（b64）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_key: Option<String>,
+    /// `add` 时把新钥提为管理钥（可增删白名单）；缺省为操作钥。
+    /// 只有管理钥发起的会话才被接受，旧版对端不带此字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_admin: Option<bool>,
 }
 
 /// 目录树传输中的一个条目。
@@ -236,6 +240,8 @@ pub enum KickCode {
     /// 服务维护等瞬时原因：稍后重连。
     Reconnect,
     /// 未归类原因（含未来新增）：按重连处理，宁可多连一次不误退。
+    /// `serde(other)` 把不认识的取值也路由到这里，整条 Kick 不会解析失败。
+    #[serde(other)]
     Unknown,
 }
 
@@ -373,6 +379,9 @@ pub enum CtrlMsg {
     },
     /// PTY 窗口尺寸变更。
     Resize { cols: u16, rows: u16 },
+    /// 本地 stdin 到达 EOF（exec 会话）：接收端关闭子进程 stdin，让 `cat` 这类
+    /// 命令按 ssh 语义收尾。
+    StdinEof,
     /// 文件传输进度确认（每 N 块一次）。
     Ack { chunk_index: u64 },
     /// 文件数据发送完毕。get 方向 agent 携带整文件 SHA-256 供接收端比对。
@@ -401,6 +410,10 @@ pub enum CtrlMsg {
     TreeEntryMeta { entry: TreeEntry },
     /// 目录传输结束：所有条目已发送完毕。
     TreeDone,
+    /// 未识别的控制消息（`serde(other)` 兜底）：新版本对端先上线的场景下，
+    /// 接收方按忽略处理而不是让整个会话解析失败。
+    #[serde(other)]
+    Unknown,
 }
 
 /// L3 Close 帧的 payload（JSON）。
@@ -633,6 +646,7 @@ mod tests {
             params: SessionParams {
                 trust_action: Some("add".into()),
                 trust_key: Some("KEY".into()),
+                trust_admin: Some(true),
                 ..Default::default()
             },
             sid: Some(1),
@@ -641,11 +655,13 @@ mod tests {
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains("\"trust\""));
         assert!(s.contains("\"trust_action\":\"add\""));
+        assert!(s.contains("\"trust_admin\":true"));
         match serde_json::from_str::<CliToRelay>(&s).unwrap() {
             CliToRelay::CreateSession { kind, params, .. } => {
                 assert_eq!(kind, SessionKind::Trust);
                 assert_eq!(params.trust_action.as_deref(), Some("add"));
                 assert_eq!(params.trust_key.as_deref(), Some("KEY"));
+                assert_eq!(params.trust_admin, Some(true));
             }
             other => panic!("unexpected variant: {other:?}"),
         }
@@ -751,5 +767,20 @@ mod tests {
         let back: SessionParams = serde_json::from_str(&s).unwrap();
         assert_eq!(back.pty_command.as_deref(), Some("echo hi"));
         assert_eq!(back.pattern.as_deref(), Some("*.log"));
+    }
+
+    /// 未知取值兜底：KickCode 与 CtrlMsg 的 serde(other) 变体，保证滚动升级时
+    /// 新取值不会让整条消息解析失败。
+    #[test]
+    fn unknown_values_fall_into_other_variants() {
+        let kick: KickCode = serde_json::from_str("\"kick_me_softly\"").unwrap();
+        assert_eq!(kick, KickCode::Unknown);
+        let ctrl: CtrlMsg = serde_json::from_str("{\"ctrl\":\"hover_pitch\"}").unwrap();
+        assert!(matches!(ctrl, CtrlMsg::Unknown));
+        // 已知取值不受影响
+        assert_eq!(
+            serde_json::from_str::<KickCode>("\"takeover\"").unwrap(),
+            KickCode::Takeover
+        );
     }
 }

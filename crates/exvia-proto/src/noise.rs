@@ -132,11 +132,12 @@ where
             if this.in_eof {
                 return Poll::Ready(Ok(()));
             }
-            // 帧头：仅在新记录开始时读取（header_pos 跨 Pending 保留）
+            // 帧头：仅在新记录开始时读取（header_pos 跨 Pending 保留）。
+            // 缓冲按已读数收窄：底层可能把前缀两个字节的其中之一单独送来。
             if !this.in_body {
                 while this.header_pos < 2 {
                     let mut tmp = [0u8; 2];
-                    let mut rb = ReadBuf::new(&mut tmp);
+                    let mut rb = ReadBuf::new(&mut tmp[this.header_pos..]);
                     match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -252,8 +253,85 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use tokio::io::duplex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// 只在 arm 后把下一次底层读限制为 1 字节，其余照常透传。
+    struct SplitFirstByte<S> {
+        inner: S,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for SplitFirstByte<S> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.armed.load(Ordering::SeqCst) {
+                let mut one = [0u8; 1];
+                let mut rb = ReadBuf::new(&mut one);
+                match Pin::new(&mut self.inner).poll_read(cx, &mut rb)? {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => {
+                        self.armed.store(false, Ordering::SeqCst);
+                        buf.put_slice(rb.filled());
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+            }
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for SplitFirstByte<S> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// 记录长度前缀的两个字节分两次到达，读头不得越界。
+    #[tokio::test]
+    async fn record_header_split_across_reads() {
+        let (a_io, b_io) = duplex(64 * 1024);
+        let armed = Arc::new(AtomicBool::new(false));
+        let a_io = SplitFirstByte {
+            inner: a_io,
+            armed: armed.clone(),
+        };
+        let k1 = XStaticSecret::from([7u8; 32]);
+        let k2 = XStaticSecret::from([9u8; 32]);
+        let (r1, r2) = tokio::join!(
+            handshake(a_io, Role::Initiator, &k1),
+            handshake(b_io, Role::Responder, &k2),
+        );
+        let mut initiator = r1.unwrap();
+        let mut responder = r2.unwrap();
+
+        responder.write_all(&[0xAB; 100]).await.unwrap();
+        responder.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        armed.store(true, Ordering::SeqCst);
+
+        let mut got = vec![0u8; 100];
+        initiator.read_exact(&mut got).await.unwrap();
+        assert!(got.iter().all(|&b| b == 0xAB));
+    }
 
     #[tokio::test]
     async fn xx_handshake_and_bidirectional() {

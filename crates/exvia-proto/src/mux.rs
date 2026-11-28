@@ -54,7 +54,7 @@ where
     pub async fn open_stream(&self) -> yamux::Result<MuxStream> {
         use tokio::io::AsyncWriteExt;
         let stream = poll_fn(|cx: &mut Context<'_>| {
-            let mut guard = self.conn.lock().unwrap();
+            let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             guard.poll_new_outbound(cx).map(|r| r.map(|s| s.compat()))
         })
         .await?;
@@ -68,7 +68,7 @@ where
     pub fn pump_now(&self) {
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
-        let mut guard = self.conn.lock().unwrap();
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let _ = guard.poll_next_inbound(&mut cx);
     }
 }
@@ -89,7 +89,7 @@ where
             // poll_fn 取消安全：Pending 时进度留在 Connection，取消后原样续跑
             let next = tokio::select! {
                 next = poll_fn(|cx: &mut Context<'_>| {
-                    let mut guard = mux.conn.lock().unwrap();
+                    let mut guard = mux.conn.lock().unwrap_or_else(|e| e.into_inner());
                     guard.poll_next_inbound(cx)
                 }) => next,
                 _ = tokio::time::sleep(PUMP_TICK) => continue,

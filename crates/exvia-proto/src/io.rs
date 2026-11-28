@@ -166,17 +166,15 @@ where
                 match Pin::new(&mut self.ws).poll_ready(cx) {
                     Poll::Ready(Ok(())) => {
                         if let Err(e) = Pin::new(&mut self.ws).start_send(msg) {
-                            self.send_error = Some(format!("control plane send failed: {e}"));
-                            return Poll::Ready(Err(std::io::Error::other(
-                                self.send_error.clone().unwrap(),
-                            )));
+                            let msg = format!("control plane send failed: {e}");
+                            self.send_error = Some(msg.clone());
+                            return Poll::Ready(Err(std::io::Error::other(msg)));
                         }
                     }
                     Poll::Ready(Err(e)) => {
-                        self.send_error = Some(format!("websocket send channel failed: {e}"));
-                        return Poll::Ready(Err(std::io::Error::other(
-                            self.send_error.clone().unwrap(),
-                        )));
+                        let msg = format!("websocket send channel failed: {e}");
+                        self.send_error = Some(msg.clone());
+                        return Poll::Ready(Err(std::io::Error::other(msg)));
                     }
                     Poll::Pending => {
                         self.pending_msg = Some(msg);

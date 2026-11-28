@@ -27,7 +27,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-rustls-pemfile = "2"
+rustls-pki-types = "1"
 rcgen = "0.14"
 # 证书有效期需要精确到秒的时间运算；time 本就是 rcgen 的传递依赖
 time = { version = "0.3", default-features = false, features = ["std"] }
@@ -55,3 +55,10 @@ portable-pty = "0.9"
 terminal_size = "0.4"
 libc = "0.2"
 dirs = "6"
+
+[profile.release]
+# 跨 crate 内联 + 单 codegen 单元，三个二进制体积明显变小
+lto = "fat"
+codegen-units = 1
+# 协议层解析不可信输入，release 下保留溢出检查
+overflow-checks = true

@@ -21,6 +21,9 @@
 //! - [`tree`]：目录传输的路径安全规则（拒绝 `..`、绝对路径与盘符）
 //! - [`resume`]：断点续传的分片命名与续传点规则
 
+// 协议层处理不可信输入，生产代码不用 unwrap（锁中毒走 into_inner；测试不受限）。
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod frame;
 pub mod io;
 pub mod keys;
@@ -109,9 +112,23 @@ pub fn version_window_note(peer: &str, ours: &str) -> Option<String> {
     None
 }
 
+/// 去掉 C0/C1 控制字符与 DEL：hostname、tags、审计里的 reason 这些字段来自
+/// 对端，直接打到终端可能注入转义序列（伪造输出、改写剪贴板）。空格和可打印
+/// 字符原样保留，换行与制表也不留——展示字段不该有它们。
+pub fn strip_control(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn strip_control_removes_escapes_but_keeps_text() {
+        // ESC 被剥掉后 ANSI 序列只剩字面文本，终端不再执行它
+        assert_eq!(strip_control("web-\u{1b}[31m1\u{1b}[0m"), "web-[31m1[0m");
+        assert_eq!(strip_control("host\u{7f}name"), "hostname");
+        assert_eq!(strip_control("plain.host"), "plain.host");
+    }
     #[test]
     fn version_compat_matrix() {
         // 同 minor、patch 不同：始终兼容

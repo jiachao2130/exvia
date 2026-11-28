@@ -12,11 +12,12 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, Mutex, Notify};
@@ -33,7 +34,18 @@ use exvia_proto::PROTOCOL_VERSION;
 
 use crate::conn::{connect, Backoff};
 
-const HEARTBEAT_INTERVAL: Duration = std::time::Duration::from_secs(30);
+/// 心跳去节律：固定周期一帧是可被流量分析识别的节律信号。每实例启动时定一次
+/// 基线 = 30s × uniform(0.8, 1.6)，逐 tick 再乘 uniform(0.85, 1.15)，实际范围
+/// 约 20.4s–55.2s，远小于中继 90s 心跳超时（relay 侧 agent_conn::HEARTBEAT_TIMEOUT）。
+const HEARTBEAT_BASELINE: Duration = Duration::from_secs(30);
+/// 基线抖动倍率区间（启动时采样一次）。
+const BASELINE_JITTER: (f64, f64) = (0.8, 1.6);
+/// 逐 tick 抖动倍率区间。
+const TICK_JITTER: (f64, f64) = (0.85, 1.15);
+/// 维护踢（Kick{Reconnect}）错峰上限：重连前 uniform(0, 上限) 随机延迟，打散
+/// relay 优雅停机向全体广播 Kick 造成的同时重连洪峰；Takeover 不适用（协议
+/// 要求立即退出，见 msgs.rs Kick 语义）。
+const KICK_STAGGER_MAX: Duration = Duration::from_secs(30);
 /// 流与邀请同序到达，正常毫秒级，10s 兜底。
 const INVITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// -R 接入连接等待回程流配对的上限，超时关闭（中继名额/建流失败的兜底）。
@@ -73,10 +85,51 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// `base × uniform(lo, hi)` 的抖动采样：心跳去节律与 Kick 错峰共用。
+/// 纯函数（rng 注入），便于单测多次采样断言上下界。
+fn jittered(base: Duration, (lo, hi): (f64, f64), rng: &mut impl Rng) -> Duration {
+    Duration::from_secs_f64(base.as_secs_f64() * rng.gen_range(lo..hi))
+}
+
 /// enroll 的 `--trusted-cli-key` 逐个规范化（同 trust 会话的 `trust_add` 规则）。
 /// 格式非法立即报错：坏键不能原样写进身份文件，否则上线后所有会话都被 fail-closed 拒绝。
 fn normalize_trusted_keys(keys: &[String]) -> anyhow::Result<Vec<String>> {
     keys.iter().map(|k| normalize_cli_key(k)).collect()
+}
+
+/// 白名单条目：b64 公钥 + 级别。两级权限：管理钥（admin=true）可增删白名单，
+/// 操作钥只能发起普通会话；enroll 的 `--trusted-cli-key` 全部是管理钥，
+/// trust add 默认加操作钥（`trust_admin=true` 才是管理钥）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "TrustedCliEntry")]
+struct TrustedCli {
+    pubkey_b64: String,
+    admin: bool,
+}
+
+/// serde 兼容层：旧格式是纯字符串数组，一律视为管理钥（存量部署行为不变）；
+/// 新格式是对象数组，admin 缺省按最低权限（操作钥）处理。
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TrustedCliEntry {
+    Entry {
+        pubkey_b64: String,
+        #[serde(default)]
+        admin: bool,
+    },
+    Legacy(String),
+}
+
+impl From<TrustedCliEntry> for TrustedCli {
+    fn from(e: TrustedCliEntry) -> Self {
+        match e {
+            TrustedCliEntry::Entry { pubkey_b64, admin } => Self { pubkey_b64, admin },
+            TrustedCliEntry::Legacy(pubkey_b64) => Self {
+                pubkey_b64,
+                admin: true,
+            },
+        }
+    }
 }
 
 /// 本地身份文件（0600）。
@@ -87,9 +140,10 @@ struct IdentityFile {
     fingerprint: String,
     ed_seed_b64: String,
     x25519_b64: String,
-    /// 可信 CLI 公钥白名单（b64）；为空拒绝所有会话（fail-closed）。
+    /// 可信 CLI 公钥白名单；为空拒绝所有会话（fail-closed）。
+    /// enroll 写入的全部是管理钥；白名单独立成文件后，这份仅作首次迁移来源。
     #[serde(default)]
-    trusted_cli_pubkeys: Vec<String>,
+    trusted_cli_pubkeys: Vec<TrustedCli>,
     #[serde(default = "default_ws_prefix")]
     ws_prefix: String,
 }
@@ -100,6 +154,10 @@ struct Invite {
     peer_pub: String,
     /// 票据里的已验签用户名，仅用于日志/审计。
     peer_name: String,
+    /// 命中的白名单公钥（ed25519 签名钥），审计日志与 trust 权限判定用。
+    signer: String,
+    /// 命中钥是否管理钥：验签时的快照，trust 会话据此做两级权限判定。
+    signer_admin: bool,
 }
 
 /// agent 运行期共享状态。
@@ -109,9 +167,11 @@ struct Core {
     server: String,
     fingerprint: String,
     ws_prefix: String,
-    /// 部署期固化的可信 CLI 公钥，中继碰不到。
-    /// 可通过 trust 会话追加（须先由白名单内的 CLI 发起），故用 RwLock。
-    trusted_cli: std::sync::RwLock<Vec<String>>,
+    /// 心跳基线（每实例启动采样一次，见 HEARTBEAT_BASELINE）。
+    hb_baseline: Duration,
+    /// 部署期固化的可信 CLI 公钥（enroll 侧全部是管理钥），中继碰不到。
+    /// 可通过 trust 会话追加（须先由白名单内的管理钥发起），条目带 admin 级别。
+    trusted_cli: std::sync::RwLock<Vec<TrustedCli>>,
     /// 白名单独立落盘，避免运行期重写含私钥的身份文件。
     allowlist_path: std::path::PathBuf,
     /// 已消费票据 nonce → 过期时间，防重放。
@@ -155,7 +215,7 @@ impl Core {
         sid: u64,
         peer_pub: &str,
         ticket: Option<&SessionTicket>,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<VerifiedTicket> {
         let trusted = self.trusted_cli.read().unwrap().clone();
         let mut seen = self.seen_tickets.lock().unwrap();
         verify_session_ticket(
@@ -171,47 +231,55 @@ impl Core {
 
     // ---- 可信 CLI 白名单维护 ----
 
-    fn trusted_snapshot(&self) -> Vec<String> {
+    fn trusted_snapshot(&self) -> Vec<TrustedCli> {
         self.trusted_cli.read().unwrap().clone()
     }
 
     /// 追加一把 CLI 公钥：幂等、去重、有上限，落盘成功后才算生效。
-    fn trust_add(&self, key: &str) -> anyhow::Result<Vec<String>> {
+    /// `admin` 指定新钥级别：缺省（false）是操作钥，只能跑会话。
+    /// 幂等命中时不借机改级别——提权须先 rm 再 add，避免一次误调用静默放权。
+    fn trust_add(&self, key: &str, admin: bool) -> anyhow::Result<Vec<TrustedCli>> {
         let key = normalize_cli_key(key)?;
         let mut list = self.trusted_cli.write().unwrap();
-        if list.iter().any(|k| k == &key) {
+        if list.iter().any(|k| k.pubkey_b64 == key) {
             return Ok(list.clone());
         }
         if list.len() >= MAX_TRUSTED_CLI {
             anyhow::bail!("allowlist is full ({MAX_TRUSTED_CLI} keys); remove one first");
         }
         let mut next = list.clone();
-        next.push(key);
+        next.push(TrustedCli {
+            pubkey_b64: key,
+            admin,
+        });
         self.persist_allowlist(&next)?;
         *list = next.clone();
         Ok(next)
     }
 
-    /// 移除一把公钥：不允许移除最后一把（否则无人能再连，且只能回到被控机手工改文件）。
-    fn trust_remove(&self, key: &str) -> anyhow::Result<Vec<String>> {
+    /// 移除一把公钥。fail-closed：不允许删掉最后一把管理钥（白名单会失去管理
+    /// 能力，只能回到被控机手工改文件）；空表同样被此检查挡下（无人能再连）。
+    fn trust_remove(&self, key: &str) -> anyhow::Result<Vec<TrustedCli>> {
         let key = normalize_cli_key(key)?;
         let mut list = self.trusted_cli.write().unwrap();
-        if !list.iter().any(|k| k == &key) {
+        let Some(pos) = list.iter().position(|k| k.pubkey_b64 == key) else {
             anyhow::bail!("key is not in the allowlist");
-        }
-        if list.len() == 1 {
+        };
+        let keeps_an_admin = list.iter().enumerate().any(|(i, k)| i != pos && k.admin);
+        if !keeps_an_admin {
             anyhow::bail!(
-                "refusing to remove the last trusted key: no one could log in afterwards"
+                "refusing to remove the last trusted key: no admin key would remain to manage the allowlist"
             );
         }
-        let next: Vec<String> = list.iter().filter(|k| *k != &key).cloned().collect();
+        let mut next = list.clone();
+        next.remove(pos);
         self.persist_allowlist(&next)?;
         *list = next.clone();
         Ok(next)
     }
 
     /// 原子落盘：临时文件 + fsync + rename，权限 0600。
-    fn persist_allowlist(&self, keys: &[String]) -> anyhow::Result<()> {
+    fn persist_allowlist(&self, keys: &[TrustedCli]) -> anyhow::Result<()> {
         let dir = self
             .allowlist_path
             .parent()
@@ -254,18 +322,27 @@ impl Core {
     }
 }
 
+/// 验签通过的产物：票据自报用户 + 命中的白名单钥及其级别。
+/// 级别供 trust 会话做两级权限判定，公钥供审计日志定位"是哪把钥匙签的"。
+#[derive(Debug)]
+struct VerifiedTicket {
+    user: String,
+    signer: String,
+    signer_admin: bool,
+}
+
 /// 票据校验的纯逻辑（无 IO，便于穷尽单测）。
 /// 中继只能透传票据，签名必须由部署期固化的白名单私钥产生；
 /// sid / machine_id / x25519_pub 绑定到本次邀请，nonce + 短过期窗口防重放。
 fn verify_session_ticket(
-    trusted_cli: &[String],
+    trusted_cli: &[TrustedCli],
     machine_id: &str,
     sid: u64,
     peer_pub: &str,
     ticket: Option<&SessionTicket>,
     now: u64,
     seen: &mut HashMap<String, u64>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<VerifiedTicket> {
     let t = ticket.ok_or_else(|| anyhow::anyhow!("missing session ticket"))?;
     if t.sid != sid {
         anyhow::bail!("ticket sid mismatch");
@@ -300,12 +377,12 @@ fn verify_session_ticket(
         );
     }
     let bytes = t.signing_bytes();
-    let verified = trusted_cli
+    let hit = trusted_cli
         .iter()
-        .any(|k| exvia_proto::Identity::verify_b64(k, &bytes, &t.sig).is_ok());
-    if !verified {
-        anyhow::bail!("ticket signature invalid: signer not in trusted cli allowlist");
-    }
+        .find(|k| exvia_proto::Identity::verify_b64(&k.pubkey_b64, &bytes, &t.sig).is_ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!("ticket signature invalid: signer not in trusted cli allowlist")
+        })?;
     seen.retain(|_, exp| *exp > now);
     if seen.insert(t.nonce.clone(), t.expires_at).is_some() {
         // 窗口边界：nonce 去重表按记录的 expires_at 清扫，两个时间都给出
@@ -315,7 +392,11 @@ fn verify_session_ticket(
             now
         );
     }
-    Ok(t.user.clone())
+    Ok(VerifiedTicket {
+        user: t.user.clone(),
+        signer: hit.pubkey_b64.clone(),
+        signer_admin: hit.admin,
+    })
 }
 
 /// -R 登记守卫：任何退出路径（含 ? 早退）都摘除投递表。
@@ -325,6 +406,36 @@ impl Drop for ReverseReg {
     fn drop(&mut self) {
         self.0.remove_reverse(self.1);
     }
+}
+
+/// enroll 预检：身份文件必须可落盘（父目录可建、目标路径可写）。必须在连中继
+/// 之前做——Register 一连上就核销一次性令牌，写盘失败再发现，令牌作废、中继
+/// 留下幽灵机器，报错只剩一个 os error 13。
+fn ensure_identity_writable(path: &Path) -> anyhow::Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(dir).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot create directory for identity file {}: {e}; use sudo or pick another path with --identity",
+            path.display()
+        )
+    })?;
+    // 目录里 create+remove 一个探针文件：权限不足/只读挂载只有真写一次才暴露
+    let probe = dir.join(format!(".exvia-enroll-probe-{}", std::process::id()));
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe);
+    let _ = std::fs::remove_file(&probe); // 探针用完即删
+    opened.map_err(|e| {
+        anyhow::anyhow!(
+            "identity path not writable ({}): {e}; use sudo or pick another path with --identity",
+            path.display()
+        )
+    })?;
+    Ok(())
 }
 
 pub async fn enroll(
@@ -341,6 +452,8 @@ pub async fn enroll(
             path.display()
         );
     }
+    // 全部本地预检先于 connect：失败即退出，不烧令牌
+    ensure_identity_writable(path)?;
     let fingerprint = exvia_proto::tls::normalize_fingerprint(fingerprint)?;
     let trusted_cli = &normalize_trusted_keys(trusted_cli)?;
     let identity = exvia_proto::Identity::generate();
@@ -374,7 +487,14 @@ pub async fn enroll(
                 fingerprint,
                 ed_seed_b64: identity.export_parts().0,
                 x25519_b64: identity.export_parts().1,
-                trusted_cli_pubkeys: trusted_cli.to_vec(),
+                // enroll 的 --trusted-cli-key 全部是管理钥：它们是白名单的初始管理者
+                trusted_cli_pubkeys: trusted_cli
+                    .iter()
+                    .map(|k| TrustedCli {
+                        pubkey_b64: k.clone(),
+                        admin: true,
+                    })
+                    .collect(),
                 ws_prefix: ws_prefix.to_string(),
             };
             exvia_proto::keys::write_private(path, &serde_json::to_string_pretty(&file)?)?;
@@ -440,25 +560,100 @@ impl Drop for InstanceGuard {
     }
 }
 
-/// 白名单文件（0600）；不存在或损坏时退回身份文件里的那份。
-fn load_allowlist(path: &Path, fallback: &[String]) -> Vec<String> {
+/// 白名单文件（0600）。缺失是正常路径：enroll 后首次 run 从身份文件里的快照
+/// 迁移重建。损坏则拒绝启动——trust rm 只改这个文件，静默回退会让已撤销的
+/// 密钥借身份文件里的旧快照复活。旧版纯字符串数组经 `TrustedCli` 的反序列化
+/// 兼容层读入，全部视为管理钥（迁移语义：存量部署行为不变）。
+fn load_allowlist(path: &Path, fallback: &[TrustedCli]) -> anyhow::Result<Vec<TrustedCli>> {
     #[derive(Deserialize)]
     struct AllowlistFile {
         #[serde(default)]
-        trusted_cli_pubkeys: Vec<String>,
+        trusted_cli_pubkeys: Vec<TrustedCli>,
     }
-    match std::fs::read_to_string(path) {
-        Ok(raw) => match serde_json::from_str::<AllowlistFile>(&raw) {
-            Ok(f) => f.trusted_cli_pubkeys,
-            Err(e) => {
-                tracing::warn!(
-                    "allowlist file {} is unreadable ({e}), using identity copy",
-                    path.display()
-                );
-                fallback.to_vec()
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!(
+                "allowlist file {} missing; rebuilding from the enroll-time copy in the identity file",
+                path.display()
+            );
+            return Ok(fallback.to_vec());
+        }
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "cannot read allowlist file {}: {e}",
+                path.display()
+            ))
+        }
+    };
+    serde_json::from_str::<AllowlistFile>(&raw)
+        .map(|f| f.trusted_cli_pubkeys)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "allowlist file {} is corrupt ({e}); fix it or delete it to rebuild from the identity copy",
+                path.display()
+            )
+        })
+}
+
+/// SIGTERM/SIGINT 优雅停机信号源。tokio 的 Signal 注册是进程级的，跨重连周期
+/// 复用同一个实例（recv 取消安全，可在多个 select 里反复等待）。
+/// 注册失败降级为永不触发：保持旧行为（内核默认处置直接杀），不给部署环境
+/// 添新的启动失败面，仅 warn 提示收尾逻辑不可用。
+#[cfg(unix)]
+struct ShutdownSignal {
+    term: Option<tokio::signal::unix::Signal>,
+    int: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+impl ShutdownSignal {
+    fn new() -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
+        let term = signal(SignalKind::terminate()).ok();
+        let int = signal(SignalKind::interrupt()).ok();
+        if term.is_none() || int.is_none() {
+            tracing::warn!(
+                "signal handler registration failed; SIGTERM/SIGINT will kill the process without cleanup"
+            );
+            return Self {
+                term: None,
+                int: None,
+            };
+        }
+        Self { term, int }
+    }
+
+    async fn wait(&mut self) {
+        match (&mut self.term, &mut self.int) {
+            (Some(t), Some(i)) => {
+                tokio::select! {
+                    _ = t.recv() => {}
+                    _ = i.recv() => {}
+                }
             }
-        },
-        Err(_) => fallback.to_vec(),
+            (Some(t), None) => {
+                let _ = t.recv().await;
+            }
+            (None, Some(i)) => {
+                let _ = i.recv().await;
+            }
+            (None, None) => std::future::pending::<()>().await,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct ShutdownSignal;
+
+#[cfg(not(unix))]
+impl ShutdownSignal {
+    fn new() -> Self {
+        Self
+    }
+
+    async fn wait(&mut self) {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -470,7 +665,7 @@ pub async fn run(identity_path: &Path) -> anyhow::Result<()> {
     let identity = exvia_proto::Identity::import_parts(&file.ed_seed_b64, &file.x25519_b64)?;
     // 白名单有独立文件后，身份文件里的那份仅作首次迁移来源。
     let allowlist_path = identity_path.with_file_name(ALLOWLIST_FILE);
-    let trusted = load_allowlist(&allowlist_path, &file.trusted_cli_pubkeys);
+    let trusted = load_allowlist(&allowlist_path, &file.trusted_cli_pubkeys)?;
     if trusted.is_empty() {
         tracing::warn!("no trusted cli pubkey allowlist: all sessions rejected (fail-closed)");
     } else {
@@ -482,6 +677,7 @@ pub async fn run(identity_path: &Path) -> anyhow::Result<()> {
         server: file.server,
         fingerprint: file.fingerprint,
         ws_prefix: file.ws_prefix,
+        hb_baseline: jittered(HEARTBEAT_BASELINE, BASELINE_JITTER, &mut rand::thread_rng()),
         trusted_cli: std::sync::RwLock::new(trusted.clone()),
         allowlist_path: allowlist_path.clone(),
         seen_tickets: std::sync::Mutex::new(HashMap::new()),
@@ -506,10 +702,11 @@ pub async fn run(identity_path: &Path) -> anyhow::Result<()> {
     );
 
     let mut backoff = Backoff::new();
+    let mut shutdown = ShutdownSignal::new();
     loop {
         // 稳定在线超过 10s 才重置退避
         let connected_at = Instant::now();
-        match run_once(&core).await {
+        match run_once(&core, &mut shutdown).await {
             Ok(()) => {
                 tracing::info!(
                     "connection ended after kick (version mismatch or takeover), exiting"
@@ -527,7 +724,14 @@ pub async fn run(identity_path: &Path) -> anyhow::Result<()> {
                 );
             }
         }
-        backoff.wait().await;
+        // 退避等待也可被信号打断（最长 60s，停机不跟着干等）
+        tokio::select! {
+            _ = backoff.wait() => {}
+            _ = shutdown.wait() => {
+                tracing::info!("SIGTERM/SIGINT received during backoff, shutting down");
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -559,8 +763,18 @@ fn kick_reaction(reason: &str, code: Option<KickCode>) -> KickReaction {
     }
 }
 
+/// 控制循环的结局：`Exit` = 被踢退出不重连（Takeover/Version）；`Reconnect` =
+/// 维护踢，清理后错峰再连；`Lost` = 连接异常断开，按退避重连；`Shutdown` =
+/// SIGTERM/SIGINT 优雅停机，清理后以 0 退出（systemd Restart=on-failure 不拉起）。
+enum Disposition {
+    Exit(String),
+    Reconnect(String),
+    Lost(anyhow::Error),
+    Shutdown,
+}
+
 // 返回值区分被踢退出与异常重连。
-async fn run_once(core: &Arc<Core>) -> anyhow::Result<()> {
+async fn run_once(core: &Arc<Core>, shutdown: &mut ShutdownSignal) -> anyhow::Result<()> {
     let ws = connect(&core.server, &core.fingerprint, &core.ws_prefix).await?;
     let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel::<String>();
     let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel::<String>();
@@ -612,14 +826,16 @@ async fn run_once(core: &Arc<Core>) -> anyhow::Result<()> {
         },
     );
 
-    // 心跳
+    // 心跳：间隔去节律（见 HEARTBEAT_BASELINE 注释）。sleep 循环替代固定
+    // interval；逐 tick 采样，退出语义不变（任务仍由下方 abort 终止）。
     let hb_core = core.clone();
     let hb_tx = outgoing_tx.clone();
     let heartbeat = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(HEARTBEAT_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tick.tick().await;
+            // ThreadRng 非 Send，不能跨 await 持有：先采样出 Duration 再 sleep，
+            // rng 临时在 let 语句末尾释放。
+            let interval = jittered(hb_core.hb_baseline, TICK_JITTER, &mut rand::thread_rng());
+            tokio::time::sleep(interval).await;
             send_json(
                 &hb_tx,
                 &AgentToRelay::Heartbeat {
@@ -631,56 +847,81 @@ async fn run_once(core: &Arc<Core>) -> anyhow::Result<()> {
 
     // 控制循环：SessionInvite 先回 Accept 再入队配对
     let disposition = loop {
-        match incoming_rx.recv().await {
-            None => break Err(anyhow::anyhow!("connection closed")),
-            Some(text) => match serde_json::from_str::<RelayToAgent>(&text) {
-                Ok(RelayToAgent::Kick { reason, code }) => match kick_reaction(&reason, code) {
-                    KickReaction::Takeover => {
+        tokio::select! {
+            msg = incoming_rx.recv() => match msg {
+                None => break Disposition::Lost(anyhow::anyhow!("connection closed")),
+                Some(text) => match serde_json::from_str::<RelayToAgent>(&text) {
+                    Ok(RelayToAgent::Kick { reason, code }) => match kick_reaction(&reason, code) {
+                        KickReaction::Takeover => {
+                            tracing::warn!(
+                                "identity taken over by another instance, exiting to avoid mutual kicks; check the identity file if unexpected"
+                            );
+                            break Disposition::Exit(reason);
+                        }
+                        KickReaction::Version => break Disposition::Exit(reason),
+                        KickReaction::Reconnect => break Disposition::Reconnect(reason),
+                    },
+                    // 中继明确拒绝注册：身份已被删除/失效或指错了中继，重连无意义，
+                    // 与 Takeover 同路径退出不重连；enroll 路径另有自己的处理
+                    Ok(RelayToAgent::RegisterErr { reason }) => {
                         tracing::warn!(
-                            "identity taken over by another instance, exiting to avoid mutual kicks; check the identity file if unexpected"
+                            "relay rejected registration: {reason}; exiting — re-enroll (`exvia-agent enroll`) or check --server"
                         );
-                        break Ok(reason);
+                        break Disposition::Exit(reason);
                     }
-                    KickReaction::Version => break Ok(reason),
-                    KickReaction::Reconnect => {
-                        break Err(anyhow::anyhow!("kicked by relay: {reason}"));
+                    Ok(RelayToAgent::SessionInvite {
+                        sid,
+                        peer_pub,
+                        peer_name: _,
+                        ticket,
+                    }) => {
+                        // 验签先于 Accept：中继说了不算，agent 独立判断。
+                        match core.verify_ticket(sid, &peer_pub, ticket.as_ref()) {
+                            Ok(verified) => {
+                                // 审计：用户名是票据自报的，命中的白名单钥才是授权依据
+                                tracing::info!(
+                                    "sid={sid} ticket verified user={} key={}",
+                                    verified.user,
+                                    key_hint(Some(&verified.signer))
+                                );
+                                send_json(&outgoing_tx, &AgentToRelay::SessionAccept { sid });
+                                core.push_invite(
+                                    sid,
+                                    Invite {
+                                        peer_pub,
+                                        peer_name: verified.user,
+                                        signer: verified.signer,
+                                        signer_admin: verified.signer_admin,
+                                    },
+                                )
+                                .await;
+                            }
+                            Err(e) => {
+                                tracing::warn!("sid={sid} session invite rejected: {e:#}");
+                                send_json(
+                                    &outgoing_tx,
+                                    &AgentToRelay::SessionReject {
+                                        sid,
+                                        reason: format!("ticket verification failed: {e}"),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    // 滚动升级：新版中继的新消息在旧 agent 上解码失败时只忽略该帧，
+                    // 断开重连会陷入"连上即断"的循环
+                    Err(e) => {
+                        tracing::warn!("unrecognized control message from relay; ignored: {e}")
                     }
                 },
-                Ok(RelayToAgent::SessionInvite {
-                    sid,
-                    peer_pub,
-                    peer_name: _,
-                    ticket,
-                }) => {
-                    // 验签先于 Accept：中继说了不算，agent 独立判断。
-                    match core.verify_ticket(sid, &peer_pub, ticket.as_ref()) {
-                        Ok(verified_user) => {
-                            tracing::info!("sid={sid} ticket verified user={verified_user}");
-                            send_json(&outgoing_tx, &AgentToRelay::SessionAccept { sid });
-                            core.push_invite(
-                                sid,
-                                Invite {
-                                    peer_pub,
-                                    peer_name: verified_user,
-                                },
-                            )
-                            .await;
-                        }
-                        Err(e) => {
-                            tracing::warn!("sid={sid} session invite rejected: {e:#}");
-                            send_json(
-                                &outgoing_tx,
-                                &AgentToRelay::SessionReject {
-                                    sid,
-                                    reason: format!("ticket verification failed: {e}"),
-                                },
-                            );
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => tracing::debug!("control message decode failed: {e}"),
             },
+            // SIGTERM/SIGINT：走与被踢退出相同的收尾路径（心跳/驱动 abort、
+            // 邀请表清理），会话随 mux 流断开收尾，进程以 0 退出
+            _ = shutdown.wait() => {
+                tracing::info!("SIGTERM/SIGINT received, shutting down gracefully");
+                break Disposition::Shutdown;
+            }
         }
     };
 
@@ -691,11 +932,26 @@ async fn run_once(core: &Arc<Core>) -> anyhow::Result<()> {
     // 残留项还可能撞上新连接的 sid 造成错误配对
     core.invites.lock().await.clear();
     match disposition {
-        Ok(reason) => {
+        Disposition::Exit(reason) => {
             tracing::info!("received kick: {reason}");
             Ok(())
         }
-        Err(e) => Err(e),
+        // 信号停机：连接已收尾，会话随 mux 流断开各自收尾（kill guard 的 Drop
+        // 兜底整组 SIGKILL）。返回 Ok → 进程 0 退出，Restart=on-failure 不拉起
+        Disposition::Shutdown => Ok(()),
+        Disposition::Reconnect(reason) => {
+            // 错峰延迟排在清理之后：连接已收尾、中继注册表即时摘除，延迟只
+            // 作用于下一次 connect 之前，不占用中继优雅停机的 10s 等待窗口；
+            // Takeover/Version 走 Exit 分支，不受延迟影响。
+            let delay = jittered(KICK_STAGGER_MAX, (0.0, 1.0), &mut rand::thread_rng());
+            tracing::info!(
+                "kicked by relay: {reason}; staggering reconnect by {:.1}s",
+                delay.as_secs_f64()
+            );
+            tokio::time::sleep(delay).await;
+            Err(anyhow::anyhow!("kicked by relay: {reason}"))
+        }
+        Disposition::Lost(e) => Err(e),
     }
 }
 
@@ -707,8 +963,10 @@ async fn handle_session(
     relay_tx: &mpsc::UnboundedSender<String>,
 ) -> anyhow::Result<()> {
     let inv = tokio::time::timeout(INVITE_TIMEOUT, core.next_invite(sid)).await?;
-    let (peer_pub, peer_name) = (inv.peer_pub, inv.peer_name);
+    let (peer_pub, peer_name, signer, signer_admin) =
+        (inv.peer_pub, inv.peer_name, inv.signer, inv.signer_admin);
     tracing::info!("sid={sid} claimed_user={peer_name} (self-asserted in the signed ticket)");
+    let started = Instant::now();
     // 握手必须有界：对端卡死不得挂住会话任务
     let handshake = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -742,21 +1000,40 @@ async fn handle_session(
     let CtrlMsg::Open { kind, params } = first.ctrl_msg()? else {
         anyhow::bail!("sid={sid} first frame is not Open");
     };
-    tracing::debug!("sid={sid} session start kind={kind:?}");
+    // 审计：会话开始升为 info，带自报用户与命中钥短指纹（授权依据是签名钥，
+    // 不是这个用户名）；结束时同样 info，带时长与结局，方便事后逐台回放。
+    tracing::info!(
+        "sid={sid} session start kind={kind:?} user={peer_name} key={}",
+        key_hint(Some(&signer))
+    );
     let result = match kind {
         SessionKind::Echo => echo_session(&mut noise, &params).await,
         SessionKind::Pty => pty_session(noise, &params).await,
-        SessionKind::Exec => exec_session(&mut noise, &params).await,
+        SessionKind::Exec => exec_session(noise, &params).await,
         SessionKind::File => file_session(&mut noise, &params).await,
         SessionKind::Tcpfwd => tcpfwd_session(noise, &params).await,
         SessionKind::TcpfwdReverse => {
             tcpfwd_reverse_session(core, relay_tx, noise, sid, peer_pub).await
         }
-        SessionKind::Trust => trust_session(core, &mut noise, &params, sid, &peer_name).await,
+        SessionKind::Trust => {
+            trust_session(
+                core,
+                &mut noise,
+                &params,
+                sid,
+                &peer_name,
+                &signer,
+                signer_admin,
+            )
+            .await
+        }
     };
+    let dur = started.elapsed().as_secs_f64();
     match &result {
-        Ok(()) => tracing::debug!("sid={sid} session finished"),
-        Err(e) => tracing::debug!("sid={sid} session error: {e}"),
+        Ok(()) => tracing::info!("sid={sid} session end kind={kind:?} dur={dur:.1}s result=ok"),
+        Err(e) => {
+            tracing::info!("sid={sid} session end kind={kind:?} dur={dur:.1}s result=error: {e:#}")
+        }
     }
     result
 }
@@ -770,41 +1047,68 @@ fn key_hint(k: Option<&str>) -> String {
     }
 }
 
-/// 可信白名单维护：能进到这里说明票据已被白名单内的 CLI 签过名，
-/// 也就是"已授权的操作者给自己再登记一把钥匙"。列表本身也回传给调用方，
-/// 便于操作者确认改动结果而不必登录被控机。
+/// add/rm 的两级权限门（纯逻辑便于单测）：改白名单必须由管理钥发起，
+/// 操作钥只能 list；未知动作不在此拦截（由分发层报 unknown action）。
+fn check_trust_permission(action: &str, signer_admin: bool) -> anyhow::Result<()> {
+    if matches!(action, "add" | "rm") && !signer_admin {
+        anyhow::bail!(
+            "action {action} requires an admin key; this session was signed by an operation key (operation keys may run sessions and list the allowlist only)"
+        );
+    }
+    Ok(())
+}
+
+/// 可信白名单维护：能进到这里说明票据已被白名单内的 CLI 签过名。两级权限：
+/// add/rm 只允许管理钥（enroll 钥或 `--admin` 提权的钥）发起，操作钥只能
+/// `list`；新钥级别取 `params.trust_admin`（缺省操作钥）。列表本身也回传给
+/// 调用方，便于操作者确认改动结果而不必登录被控机。
 async fn trust_session<S>(
     core: &Arc<Core>,
     io: &mut S,
     params: &SessionParams,
     sid: u64,
     peer_name: &str,
+    signer: &str,
+    signer_admin: bool,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let action = params.trust_action.clone().unwrap_or_else(|| "list".into());
-    let outcome: anyhow::Result<Vec<String>> = match action.as_str() {
-        "list" => Ok(core.trusted_snapshot()),
-        "add" => params
-            .trust_key
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing trust_key"))
-            .and_then(|k| core.trust_add(k)),
-        "rm" => params
-            .trust_key
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing trust_key"))
-            .and_then(|k| core.trust_remove(k)),
-        other => anyhow::bail!("unknown trust action: {other}"),
-    };
+    let outcome: anyhow::Result<Vec<String>> = check_trust_permission(&action, signer_admin)
+        .and_then(|()| match action.as_str() {
+            "list" => Ok(core
+                .trusted_snapshot()
+                .into_iter()
+                .map(|k| k.pubkey_b64)
+                .collect()),
+            "add" => params
+                .trust_key
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("missing trust_key"))
+                .and_then(|k| core.trust_add(k, params.trust_admin.unwrap_or(false)))
+                .map(|list| list.into_iter().map(|e| e.pubkey_b64).collect()),
+            "rm" => params
+                .trust_key
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("missing trust_key"))
+                .and_then(|k| core.trust_remove(k))
+                .map(|list| list.into_iter().map(|e| e.pubkey_b64).collect()),
+            other => anyhow::bail!("unknown trust action: {other}"),
+        });
     match outcome {
         Ok(keys) => {
             // `claimed_user` 用词刻意：名字是 CLI 在票据里自报的（签名覆盖该字段，
             // 中继改不了），但被控端只能证明"这把白名单钥匙报了这名"，不能证明
             // 名字对应哪个人。授权依据始终是签名，不是这个名字。
+            // by= 发起钥、key= 目标钥；new_admin= 只对 add 有意义：审计新钥级别。
+            let new_level = match action.as_str() {
+                "add" => format!(" new_admin={}", params.trust_admin.unwrap_or(false)),
+                _ => String::new(),
+            };
             tracing::info!(
-                "sid={sid} allowlist action={action} claimed_user={peer_name} key={} -> {} keys now",
+                "sid={sid} allowlist action={action}{new_level} claimed_user={peer_name} by={} key={} -> {} keys now",
+                key_hint(Some(signer)),
                 key_hint(params.trust_key.as_deref()),
                 keys.len()
             );
@@ -814,7 +1118,8 @@ where
         }
         Err(e) => {
             tracing::warn!(
-                "sid={sid} allowlist action={action} key={} rejected: {e}",
+                "sid={sid} allowlist action={action} claimed_user={peer_name} by={} key={} rejected: {e}",
+                key_hint(Some(signer)),
                 key_hint(params.trust_key.as_deref())
             );
             write_frame(
@@ -1028,6 +1333,7 @@ where
         };
         let mut received: u64 = start;
         let mut chunk_index: u64 = 0;
+        let mut unknown_ctrl = false;
         let result: anyhow::Result<()> = loop {
             let Some(frame) = read_frame(io).await? else {
                 break Err(anyhow::anyhow!("peer closed during transfer"));
@@ -1043,8 +1349,11 @@ where
                     }
                 }
                 FrameKind::Ctrl => {
-                    if matches!(frame.ctrl_msg()?, CtrlMsg::Eof { .. }) {
-                        break Ok(());
+                    let msg = frame.ctrl_msg()?;
+                    match msg {
+                        CtrlMsg::Eof { .. } => break Ok(()),
+                        CtrlMsg::Unknown => warn_unknown_ctrl_once(&mut unknown_ctrl, "file put"),
+                        _ => {}
                     }
                 }
                 FrameKind::Shutdown => {} // 文件会话以 Eof/Close 划界，半关闭无操作
@@ -1821,6 +2130,15 @@ fn command_timeout(
     (timeout, fut)
 }
 
+/// CtrlMsg::Unknown（serde(other) 兜底）去重告警：滚动升级期新版 CLI 的控制帧
+/// 可能高频到达，只 warn 首帧防刷屏；未知帧一律忽略，不影响会话。
+fn warn_unknown_ctrl_once(warned: &mut bool, ctx: &str) {
+    if !*warned {
+        *warned = true;
+        tracing::warn!("{ctx}: unknown ctrl frame from peer (newer CLI version?); ignored");
+    }
+}
+
 /// 交互式终端：在 PTY 里拉起用户 shell，双向透传。
 async fn pty_session<S>(io: S, params: &SessionParams) -> anyhow::Result<()>
 where
@@ -1903,20 +2221,49 @@ where
     // 只有输出通道关闭才允许 join；其余路径 reader 可能仍阻塞在 master read
     // （slave fd 被孙进程持有），join 会永久挂起
     let mut reader_done = false;
-    // 输入半关闭后置 None：关掉发送端，write 线程退出并 drop PTY writer（见上）
+    // 输入投递权归路由任务；主循环只留一个克隆用于半关闭同步与收尾
+    let router_tx = in_tx.clone();
     let mut in_tx = Some(in_tx);
     let (mut noise_r, mut noise_w) = tokio::io::split(io);
     let (frames_tx, mut frames_rx) = mpsc::channel::<Frame>(16);
+    // 帧路由任务：Data 帧直接投递输入通道，通道满时背压落在这个独立任务上
+    // （对端按 TCP 流控停发），主循环的输出泵与 Resize/Close 处理不被拖累。
+    // 旧实现把 send 放在主循环 select 臂里，前台程序不读 stdin 时输入通道填满，
+    // 主循环卡死在 send——输出断流、Close/Resize 失效，与"程序同时被输出阻塞"
+    // 叠加即永久死锁（粘贴大文本场景）。
     tokio::spawn(async move {
-        while let Ok(Some(f)) = read_frame(&mut noise_r).await {
-            if frames_tx.send(f).await.is_err() {
-                break;
+        let mut router_tx = Some(router_tx);
+        while let Some(frame) = read_frame(&mut noise_r).await.ok().flatten() {
+            match frame.kind {
+                FrameKind::Data => {
+                    // 输入已半关闭时迟到的数据无从投递，直接丢弃
+                    if let Some(tx) = &router_tx {
+                        // 写线程已死（PTY 异常）：断开 frames_tx 让主循环收尾，语义同旧实现
+                        if tx.send(frame.payload).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                // 输入 EOF（ssh 语义）：路由侧放下发送端，写线程退出时 drop PTY
+                // writer，把 EOF 传播给 slave；帧转给主循环同步放下它的克隆
+                FrameKind::Shutdown => {
+                    router_tx = None;
+                    if frames_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+                _ => {
+                    if frames_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
     // --timeout（exec -t）：到点杀掉 PTY 里的命令并回 124（与 exec 会话同语义）；
     // 交互 shell 不带 timeout_secs，此臂不启用，行为不变
     let (timeout, mut timeout_fut) = command_timeout(params.timeout_secs);
+    let mut unknown_ctrl = false; // CtrlMsg::Unknown 去重告警（见 warn_unknown_ctrl_once）
     loop {
         tokio::select! {
             // PTY 输出 → 远端
@@ -1934,21 +2281,17 @@ where
                     }
                 }
             }
-            // 远端输入 → PTY；窗口变更；关闭
+            // 控制帧与退出（数据帧由路由任务直投输入通道，见上）
             frame = frames_rx.recv() => {
                 let Some(frame) = frame else { break }; // 对端关闭或流错误
                 match frame {
-                    Frame { kind: FrameKind::Data, payload } => {
-                        // 输入已半关闭时迟到的数据无从投递，直接丢弃
-                        if let Some(tx) = &in_tx {
-                            if tx.send(payload).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
                     Frame { kind: FrameKind::Ctrl, payload } => {
-                        if let Ok(CtrlMsg::Resize { cols, rows }) = serde_json::from_slice::<CtrlMsg>(&payload) {
-                            let _ = pair.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+                        match serde_json::from_slice::<CtrlMsg>(&payload) {
+                            Ok(CtrlMsg::Resize { cols, rows }) => {
+                                let _ = pair.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+                            }
+                            Ok(CtrlMsg::Unknown) => warn_unknown_ctrl_once(&mut unknown_ctrl, "pty session"),
+                            _ => {}
                         }
                     }
                     Frame { kind: FrameKind::Close, payload } => {
@@ -1957,10 +2300,10 @@ where
                         exit_code = info.code;
                         break;
                     }
-                    // 对端输入 EOF（ssh 语义）：关掉输入半边。write 线程退出时 drop PTY
-                    // writer，slave 读 stdin 得到 EOF，shell 如 bash 自行退出；输出泵与
-                    // 退出码回传照常，会话等子进程自然结束
+                    // 对端输入 EOF（ssh 语义）：主循环侧放下发送端；路由任务收到同一
+                    // 帧也会放下它的，两端克隆都消失后 write 线程退出并传播 EOF
                     Frame { kind: FrameKind::Shutdown, .. } => in_tx = None,
+                    _ => {}
                 }
             }
             // --timeout 到点：杀命令、报文案、回 124（文案与 exec 会话一致）
@@ -1996,7 +2339,9 @@ where
     if reader_done {
         let _ = read_thread.join(); // 线程已退出，join 只是收尸
     }
-    drop(in_tx); // 关闭输入通道，write 线程自然退出
+    // 放下主循环侧的输入克隆；路由任务随流 EOF/错误退出后放下它那份，
+    // 两端都消失 write 线程才退出并 drop PTY writer
+    drop(in_tx);
     write_frame(
         &mut noise_w,
         &Frame::close(&CloseInfo {
@@ -2008,15 +2353,15 @@ where
     Ok(())
 }
 
-/// 一次性命令执行：stdout/stderr 分通道回传，带回退出码。
-async fn exec_session<S>(io: &mut S, params: &SessionParams) -> anyhow::Result<()>
+/// 一次性命令执行：stdin 透传，stdout/stderr 分通道回传，带回退出码。
+async fn exec_session<S>(mut io: S, params: &SessionParams) -> anyhow::Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let program = params.cmd.clone().unwrap_or_default();
     if program.is_empty() {
         write_frame(
-            io,
+            &mut io,
             &Frame::close(&CloseInfo {
                 code: Some(127),
                 reason: Some("empty command".into()),
@@ -2027,7 +2372,8 @@ where
     }
     let mut command = tokio::process::Command::new(&program);
     command.args(&params.argv);
-    command.stdin(std::process::Stdio::null());
+    // stdin 管道化：远端输入由此转发给子进程（ssh 语义）
+    command.stdin(std::process::Stdio::piped());
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
     // 独立进程组：超时/收尾时整组 kill。`sh -c 'sleep 30'` 里只杀 shell 会留下
@@ -2041,12 +2387,12 @@ where
             // 否则终端提示符会贴在错误后面
             let reason = format!("cannot start {program}: {e}\n");
             let _ = write_frame(
-                io,
+                &mut io,
                 &Frame::data([1u8].into_iter().chain(reason.bytes()).collect::<Vec<u8>>()),
             )
             .await;
             write_frame(
-                io,
+                &mut io,
                 &Frame::close(&CloseInfo {
                     code: Some(127),
                     reason: None,
@@ -2058,6 +2404,7 @@ where
     };
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
+    let stdin = child.stdin.take().expect("stdin piped");
 
     // 输出通道有界（32×8KB=256KB）：管道填满→子进程写阻塞→天然背压
     let (tx, mut rx) = mpsc::channel::<(u8, Vec<u8>)>(32);
@@ -2083,21 +2430,66 @@ where
     pump(stdout, 0, tx.clone());
     pump(stderr, 1, tx);
 
+    // 入站泵：会话流读半独立循环，Data 帧写入 child stdin（仿 pty_session 的
+    // 双向泵）。stdin 由泵任务持有：子进程已退出时写失败即结束泵（不影响会话）；
+    // StdinEof 或流 EOF 时 drop stdin，让 cat 这类命令按 ssh 语义收到 EOF。
+    let (mut io_r, mut io_w) = tokio::io::split(io);
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let mut stdin = Some(stdin);
+        let mut unknown_ctrl = false;
+        loop {
+            match read_frame(&mut io_r).await {
+                Ok(Some(Frame {
+                    kind: FrameKind::Data,
+                    payload,
+                })) => {
+                    // 输入已半关闭后迟到的数据无处投递，丢弃
+                    let Some(s) = stdin.as_mut() else { continue };
+                    if s.write_all(&payload).await.is_err() {
+                        break; // 子进程已退出（管道破裂），stdin 随任务结束被 drop
+                    }
+                }
+                Ok(Some(Frame {
+                    kind: FrameKind::Ctrl,
+                    payload,
+                })) => match serde_json::from_slice::<CtrlMsg>(&payload) {
+                    Ok(CtrlMsg::StdinEof) => {
+                        stdin = None; // 关闭发送端 → 子进程读到 EOF 自行收尾
+                    }
+                    Ok(CtrlMsg::Unknown) => {
+                        warn_unknown_ctrl_once(&mut unknown_ctrl, "exec session")
+                    }
+                    _ => {}
+                },
+                Ok(Some(_)) => {}
+                _ => break, // 流 EOF 或读错误：同样以 drop stdin 收尾
+            }
+        }
+    });
+
     let (timeout, mut timeout_fut) = command_timeout(params.timeout_secs);
 
     // 监督任务：等进程退出或外部 kill（kill 整个进程组）
     let pgid = child.id().unwrap_or(0);
+    // "组仍在"标记：wait 收尸后清零，守卫 drop 不再对可能复用的 pgid 开火
+    let live = Arc::new(AtomicBool::new(true));
+    let live_for_sup = live.clone();
     let (kill_tx, mut kill_rx) = mpsc::unbounded_channel::<()>();
-    let _kill_guard = ExecKillGuard(kill_tx.clone());
+    let _kill_guard = ExecKillGuard { pgid, live };
     let mut sup: tokio::task::JoinHandle<anyhow::Result<i32>> = tokio::spawn(async move {
         tokio::select! {
-            st = child.wait() => Ok(st.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1)),
+            st = child.wait() => {
+                live_for_sup.store(false, Ordering::Relaxed);
+                Ok(st.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1))
+            }
             _ = kill_rx.recv() => {
                 #[cfg(unix)]
                 kill_process_group(pgid);
                 #[cfg(not(unix))]
                 let _ = child.start_kill();
                 let st = child.wait().await;
+                live_for_sup.store(false, Ordering::Relaxed);
                 Ok(st.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1))
             }
         }
@@ -2108,7 +2500,7 @@ where
         tokio::select! {
             item = rx.recv() => match item {
                 Some((mark, data)) => {
-                    if write_frame(io, &Frame::data([mark].into_iter().chain(data).collect::<Vec<u8>>())).await.is_err() {
+                    if write_frame(&mut io_w, &Frame::data([mark].into_iter().chain(data).collect::<Vec<u8>>())).await.is_err() {
                         exit_code = -1;
                         break;
                     }
@@ -2125,7 +2517,7 @@ where
             }
             _ = &mut timeout_fut, if timeout.is_some() => {
                 let _ = kill_tx.send(());
-                let _ = write_frame(io, &Frame::data([1u8].into_iter().chain("timed out, process killed".as_bytes().to_vec()).collect::<Vec<u8>>())).await;
+                let _ = write_frame(&mut io_w, &Frame::data([1u8].into_iter().chain("timed out, process killed".as_bytes().to_vec()).collect::<Vec<u8>>())).await;
                 exit_code = 124;
                 break;
             }
@@ -2136,7 +2528,7 @@ where
     let drain_deadline = tokio::time::Instant::now() + DRAIN_LIMIT;
     while let Ok(Some((mark, data))) = tokio::time::timeout_at(drain_deadline, rx.recv()).await {
         if write_frame(
-            io,
+            &mut io_w,
             &Frame::data([mark].into_iter().chain(data).collect::<Vec<u8>>()),
         )
         .await
@@ -2147,7 +2539,7 @@ where
     }
     // _kill_guard 在任何退出路径 drop 时请求整组 kill（含 ? 早退）。
     write_frame(
-        io,
+        &mut io_w,
         &Frame::close(&CloseInfo {
             code: Some(exit_code),
             reason: None,
@@ -2157,12 +2549,21 @@ where
     Ok(())
 }
 
-/// exec 进程组清理守卫：任何退出路径（含 `?` 早退）都请求整组 kill，同 ReverseReg。
-struct ExecKillGuard(mpsc::UnboundedSender<()>);
+/// exec 进程组清理守卫：会话任务在任何路径被撤销（含 `?` 早退、信号停机时
+/// 运行时 drop 任务）时，直接对整组 SIGKILL。直杀而非发消息给监督任务：停机
+/// 时监督任务自身可能已被撤销，没人再收消息。`live` 由监督任务在 wait 收尸
+/// 后清零——子进程已收尸则 pgid 可能被内核复用，此时绝不能按组开火。
+struct ExecKillGuard {
+    pgid: u32,
+    live: Arc<AtomicBool>,
+}
 
 impl Drop for ExecKillGuard {
     fn drop(&mut self) {
-        let _ = self.0.send(());
+        if self.live.load(Ordering::Relaxed) {
+            #[cfg(unix)]
+            kill_process_group(self.pgid);
+        }
     }
 }
 
@@ -2217,7 +2618,8 @@ fn tofu_check(remote_static: Option<&[u8; 32]>, invite_pub_b64: &str) -> anyhow:
 }
 
 /// 对 exec 子进程所在进程组发 SIGKILL。`process_group(0)` 令 pid 即 pgid，负号按组发信号。
-/// 仅在监督任务持有 child 时调用，避免子进程退出后 pgid 被复用误伤。
+/// 调用方必须确认子进程尚未收尸（监督任务持有 child，或守卫的 live 标志仍为真），
+/// 避免子进程退出后 pgid 被复用误伤无关进程。
 #[cfg(unix)]
 fn kill_process_group(pgid: u32) {
     if pgid == 0 {
@@ -2338,6 +2740,42 @@ mod tests {
         ));
     }
 
+    // 心跳去节律：多次采样必须全部落在设计区间 20.4s–55.2s
+    // （30s × [0.8,1.6) × [0.85,1.15)），上界远小于中继 90s 心跳超时。
+    #[test]
+    fn heartbeat_jitter_samples_stay_in_bounds() {
+        let mut rng = rand::thread_rng();
+        let lo = 30.0 * 0.8 * 0.85;
+        let hi = 30.0 * 1.6 * 1.15;
+        for _ in 0..1000 {
+            let baseline = jittered(HEARTBEAT_BASELINE, BASELINE_JITTER, &mut rng);
+            assert!(
+                baseline.as_secs_f64() >= 24.0 && baseline.as_secs_f64() < 48.0,
+                "baseline out of [24,48): {baseline:?}"
+            );
+            let tick = jittered(baseline, TICK_JITTER, &mut rng);
+            // 浮点容差 1μs：吸收倍率乘法的 ulp 噪声
+            assert!(
+                tick.as_secs_f64() >= lo - 1e-6,
+                "tick below lower bound: {tick:?}"
+            );
+            assert!(
+                tick.as_secs_f64() < hi + 1e-6,
+                "tick above upper bound: {tick:?}"
+            );
+        }
+    }
+
+    // Kick 错峰：延迟必须落在 [0, 上限) 内。
+    #[test]
+    fn kick_stagger_samples_stay_below_max() {
+        let mut rng = rand::thread_rng();
+        for _ in 0..1000 {
+            let d = jittered(KICK_STAGGER_MAX, (0.0, 1.0), &mut rng);
+            assert!(d < KICK_STAGGER_MAX, "stagger above max: {d:?}");
+        }
+    }
+
     // 票据验签是中继不可信模型下的唯一授权依据
 
     const MACHINE: &str = "machine-1";
@@ -2362,27 +2800,38 @@ mod tests {
         t
     }
 
+    /// 测试用：公钥包成管理钥条目（enroll `--trusted-cli-key` 语义）。
+    fn admin_list(keys: &[String]) -> Vec<TrustedCli> {
+        keys.iter()
+            .map(|k| TrustedCli {
+                pubkey_b64: k.clone(),
+                admin: true,
+            })
+            .collect()
+    }
+
     fn verify(
-        trusted: &[String],
+        trusted: &[TrustedCli],
         t: Option<&SessionTicket>,
         sid: u64,
         peer_pub: &str,
         seen: &mut HashMap<String, u64>,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<VerifiedTicket> {
         verify_session_ticket(trusted, MACHINE, sid, peer_pub, t, NOW, seen)
     }
 
     #[test]
     fn ticket_valid_passes_and_is_tamper_evident() {
         let cli = exvia_proto::Identity::generate();
-        let trusted = vec![cli.ed25519_pub_b64()];
+        let trusted = admin_list(&[cli.ed25519_pub_b64()]);
         let t = ticket(&cli, |_| {});
         let peer = t.x25519_pub.clone();
         let mut seen = HashMap::new();
-        assert_eq!(
-            verify(&trusted, Some(&t), 42, &peer, &mut seen).unwrap(),
-            "alice"
-        );
+        let v = verify(&trusted, Some(&t), 42, &peer, &mut seen).unwrap();
+        assert_eq!(v.user, "alice");
+        // 验签产物带上命中钥本身，审计日志与 trust 权限判定都靠它
+        assert_eq!(v.signer, cli.ed25519_pub_b64());
+        assert!(v.signer_admin);
         assert_eq!(seen.get(&t.nonce), Some(&t.expires_at));
 
         // 改写 user 后验签失败（签名字节含 user）
@@ -2398,14 +2847,14 @@ mod tests {
     #[test]
     fn ticket_missing_is_rejected() {
         let cli = exvia_proto::Identity::generate();
-        let trusted = vec![cli.ed25519_pub_b64()];
+        let trusted = admin_list(&[cli.ed25519_pub_b64()]);
         assert!(verify(&trusted, None, 42, "any", &mut HashMap::new()).is_err());
     }
 
     #[test]
     fn ticket_binds_sid_machine_and_peer_pub() {
         let cli = exvia_proto::Identity::generate();
-        let trusted = vec![cli.ed25519_pub_b64()];
+        let trusted = admin_list(&[cli.ed25519_pub_b64()]);
 
         // 每个用例重新签名，确保失败是绑定字段不一致而非签名失效
         let wrong_sid = ticket(&cli, |t| t.sid = 43);
@@ -2443,7 +2892,7 @@ mod tests {
     #[test]
     fn ticket_expiry_window_is_bounded() {
         let cli = exvia_proto::Identity::generate();
-        let trusted = vec![cli.ed25519_pub_b64()];
+        let trusted = admin_list(&[cli.ed25519_pub_b64()]);
         let expired = ticket(&cli, |t| t.expires_at = NOW - 1);
         let err = verify(
             &trusted,
@@ -2507,7 +2956,7 @@ mod tests {
     #[test]
     fn ticket_expired_error_reports_parseable_skew() {
         let cli = exvia_proto::Identity::generate();
-        let trusted = vec![cli.ed25519_pub_b64()];
+        let trusted = admin_list(&[cli.ed25519_pub_b64()]);
         let expired = ticket(&cli, |t| t.expires_at = NOW - 120);
         let err = verify(
             &trusted,
@@ -2547,7 +2996,7 @@ mod tests {
         // 中继用自己的私钥伪造票据：不在白名单内
         let forged = ticket(&attacker, |mut_| mut_.nonce = "relay-forged".into());
         assert!(verify(
-            &[cli.ed25519_pub_b64()],
+            &admin_list(&[cli.ed25519_pub_b64()]),
             Some(&forged),
             42,
             &forged.x25519_pub,
@@ -2556,7 +3005,7 @@ mod tests {
         .is_err());
         // 白名单里混了无关公钥也不能放行
         assert!(verify(
-            &[attacker.ed25519_pub_b64()],
+            &admin_list(&[attacker.ed25519_pub_b64()]),
             Some(&t),
             42,
             &peer,
@@ -2565,10 +3014,52 @@ mod tests {
         .is_err());
     }
 
+    // 命中钥本身要回到调用方：多钥白名单下能指认"是哪把钥签的"，且带出其级别
+    // （trust 会话的两级权限判定依据）
+    #[test]
+    fn verify_reports_the_matched_key_and_its_level() {
+        let admin_cli = exvia_proto::Identity::generate();
+        let op_cli = exvia_proto::Identity::generate();
+        let trusted = vec![
+            TrustedCli {
+                pubkey_b64: admin_cli.ed25519_pub_b64(),
+                admin: true,
+            },
+            TrustedCli {
+                pubkey_b64: op_cli.ed25519_pub_b64(),
+                admin: false,
+            },
+        ];
+        // 操作钥签的票据：命中操作钥，级别 false
+        let op_t = ticket(&op_cli, |x| x.nonce = "op-nonce".into());
+        let v = verify(
+            &trusted,
+            Some(&op_t),
+            42,
+            &op_t.x25519_pub,
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(v.signer, op_cli.ed25519_pub_b64());
+        assert!(!v.signer_admin);
+        // 管理钥签的票据：命中管理钥，级别 true
+        let admin_t = ticket(&admin_cli, |x| x.nonce = "admin-nonce".into());
+        let v = verify(
+            &trusted,
+            Some(&admin_t),
+            42,
+            &admin_t.x25519_pub,
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(v.signer, admin_cli.ed25519_pub_b64());
+        assert!(v.signer_admin);
+    }
+
     #[test]
     fn ticket_nonce_replay_blocked_but_pruned_after_expiry() {
         let cli = exvia_proto::Identity::generate();
-        let trusted = vec![cli.ed25519_pub_b64()];
+        let trusted = admin_list(&[cli.ed25519_pub_b64()]);
         let t = ticket(&cli, |_| {});
         let peer = t.x25519_pub.clone();
         let mut seen = HashMap::new();
@@ -2651,6 +3142,42 @@ mod tests {
         assert!(normalize_trusted_keys(&[]).unwrap().is_empty());
     }
 
+    // enroll 预检：可写目录通过且探针不残留；不可写目录在联网前就报错，
+    // 报错带身份路径与 --identity 提示
+    #[cfg(unix)]
+    #[test]
+    fn enroll_precheck_writable_probe_and_failure_message() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = test_dir("precheck");
+        let id = dir.join("identity.json");
+        ensure_identity_writable(&id).unwrap();
+        // 探针用完即删，目录里不得留 .exvia-enroll-probe-* 残留
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftovers.iter().all(|n| !n.contains("probe")),
+            "probe left behind: {leftovers:?}"
+        );
+
+        // 只读目录：预检失败，报错可指导换路径
+        let ro = test_dir("precheck-ro");
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let err = ensure_identity_writable(&ro.join("identity.json"))
+            .unwrap_err()
+            .to_string();
+        // 还原权限才能清目录
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&ro).ok();
+        assert!(
+            err.contains("identity.json") && err.contains("--identity"),
+            "{err}"
+        );
+    }
+
     fn test_dir(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!(
             "exvia-agent-{tag}-{}-{}",
@@ -2662,6 +3189,164 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    // 白名单损坏不得静默回退（撤销过的密钥会复活）；缺失才是迁移路径，
+    // 回退到 enroll 时的快照重建（enroll 快照全部是管理钥）
+    #[test]
+    fn load_allowlist_missing_falls_back_corrupt_refuses() {
+        let dir = test_dir("allowlist");
+        let path = dir.join("trusted-cli.json");
+        let fb = vec![TrustedCli {
+            pubkey_b64: "k1".into(),
+            admin: true,
+        }];
+        // 缺失：回退身份文件里的 enroll 快照
+        assert_eq!(load_allowlist(&path, &fb).unwrap(), fb);
+        // 损坏：拒绝启动，报错带文件路径
+        std::fs::write(&path, b"{not json").unwrap();
+        let err = load_allowlist(&path, &fb).unwrap_err().to_string();
+        assert!(err.contains("trusted-cli.json"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // 旧格式迁移：纯字符串数组一律视为管理钥（存量部署升级后行为不变），
+    // 白名单文件与身份文件共用同一兼容层
+    #[test]
+    fn legacy_string_entries_migrate_as_admin_keys() {
+        let dir = test_dir("allowlist-legacy");
+        let path = dir.join("trusted-cli.json");
+        std::fs::write(&path, r#"{"trusted_cli_pubkeys":["k-old-1","k-old-2"]}"#).unwrap();
+        let loaded = load_allowlist(&path, &[]).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(
+            loaded.iter().all(|k| k.admin),
+            "legacy entries must migrate as admin keys: {loaded:?}"
+        );
+        assert_eq!(loaded[0].pubkey_b64, "k-old-1");
+        std::fs::remove_dir_all(&dir).ok();
+
+        // 身份文件旧格式：读入后同样全管理钥（回退路径即 enroll 管理钥）
+        let legacy_identity = r#"{"machine_id":"m","server":"wss://s","fingerprint":"fp","ed_seed_b64":"e","x25519_b64":"x","trusted_cli_pubkeys":["k-a","k-b"]}"#;
+        let id: IdentityFile = serde_json::from_str(legacy_identity).unwrap();
+        assert!(
+            id.trusted_cli_pubkeys.iter().all(|k| k.admin),
+            "legacy identity entries must migrate as admin keys: {:?}",
+            id.trusted_cli_pubkeys
+        );
+
+        // 新格式对象数组：级别原样保留；对象缺 admin 字段按最低权限（操作钥）
+        let dir2 = test_dir("allowlist-objects");
+        let path2 = dir2.join("trusted-cli.json");
+        std::fs::write(
+            &path2,
+            r#"{"trusted_cli_pubkeys":[{"pubkey_b64":"k-admin","admin":true},{"pubkey_b64":"k-op","admin":false},{"pubkey_b64":"k-default"}]}"#,
+        )
+        .unwrap();
+        let loaded = load_allowlist(&path2, &[]).unwrap();
+        assert_eq!(
+            loaded,
+            vec![
+                TrustedCli {
+                    pubkey_b64: "k-admin".into(),
+                    admin: true
+                },
+                TrustedCli {
+                    pubkey_b64: "k-op".into(),
+                    admin: false
+                },
+                TrustedCli {
+                    pubkey_b64: "k-default".into(),
+                    admin: false
+                },
+            ]
+        );
+        std::fs::remove_dir_all(&dir2).ok();
+    }
+
+    // 两级权限门：add/rm 必须由管理钥发起，操作键只能 list；拒绝原因要能
+    // 让操作者一眼看出"发起钥级别不够"
+    #[test]
+    fn trust_permission_gate_rejects_operation_key_for_add_and_rm() {
+        assert!(check_trust_permission("list", false).is_ok());
+        for a in ["add", "rm"] {
+            assert!(check_trust_permission(a, true).is_ok(), "{a} by admin");
+            let err = check_trust_permission(a, false).unwrap_err().to_string();
+            assert!(err.contains("admin key") && err.contains(a), "{err}");
+        }
+        // 未知动作不在此拦截，由分发层报 unknown action
+        assert!(check_trust_permission("bogus", false).is_ok());
+    }
+
+    // 两级权限的存储语义：add 默认操作钥、admin=true 才是管理钥；幂等 add 不
+    // 借机提权；落盘为新对象格式且可读回；删最后一把管理钥 fail-closed 被拒
+    #[test]
+    fn trust_add_levels_and_remove_protects_last_admin() {
+        let dir = test_dir("trust-two-tier");
+        let k = |b: u8| base64::engine::general_purpose::STANDARD.encode([b; 32]);
+        let core = Arc::new(Core {
+            identity: exvia_proto::Identity::generate(),
+            machine_id: "machine-test".into(),
+            server: String::new(),
+            fingerprint: String::new(),
+            ws_prefix: "/_exvia".into(),
+            hb_baseline: HEARTBEAT_BASELINE,
+            trusted_cli: std::sync::RwLock::new(vec![TrustedCli {
+                pubkey_b64: k(1),
+                admin: true,
+            }]),
+            allowlist_path: dir.join("trusted-cli.json"),
+            seen_tickets: std::sync::Mutex::new(HashMap::new()),
+            sessions: AtomicU32::new(0),
+            invites: Mutex::new(HashMap::new()),
+            invite_notify: Notify::new(),
+            reverse_streams: std::sync::Mutex::new(HashMap::new()),
+        });
+        // 管理钥发起 add：默认操作钥，--admin（trust_admin=true）才提权
+        core.trust_add(&k(2), false).unwrap();
+        core.trust_add(&k(3), true).unwrap();
+        let level = |key: &str, snap: &[TrustedCli]| {
+            snap.iter().find(|e| e.pubkey_b64 == key).map(|e| e.admin)
+        };
+        let snap = core.trusted_snapshot();
+        assert_eq!(
+            level(&k(2), &snap),
+            Some(false),
+            "default add = operation key"
+        );
+        assert_eq!(
+            level(&k(3), &snap),
+            Some(true),
+            "trust_admin=true = admin key"
+        );
+        // 幂等：重复 add 不改级别——提权必须先 rm 再 add，显式动作才放权
+        core.trust_add(&k(2), true).unwrap();
+        let snap = core.trusted_snapshot();
+        assert_eq!(level(&k(2), &snap), Some(false), "re-add must not elevate");
+        assert_eq!(snap.len(), 3);
+        // 落盘的是新对象格式（含 admin 字段），重启读回级别不丢
+        let raw = std::fs::read_to_string(dir.join("trusted-cli.json")).unwrap();
+        assert!(
+            raw.contains("\"pubkey_b64\"") && raw.contains("\"admin\""),
+            "allowlist file must use the object format: {raw}"
+        );
+        // 两把管理钥时可以删其一；只剩最后一把管理钥时必须拒绝
+        core.trust_remove(&k(1)).unwrap();
+        let err = core.trust_remove(&k(3)).unwrap_err().to_string();
+        assert!(err.contains("last trusted key"), "{err}");
+        let snap = core.trusted_snapshot();
+        assert_eq!(snap.len(), 2, "refused removal must not change the list");
+        // 操作钥可以删（管理钥仍在），删完允许清单只剩管理钥
+        core.trust_remove(&k(2)).unwrap();
+        let snap = core.trusted_snapshot();
+        assert_eq!(
+            snap,
+            vec![TrustedCli {
+                pubkey_b64: k(3),
+                admin: true
+            }]
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     // get 远端尾分量通配：与 put 侧 CLI 展开同一套语义（不匹配隐藏文件、只支持
@@ -2721,6 +3406,7 @@ mod tests {
             server: String::new(),
             fingerprint: String::new(),
             ws_prefix: "/_exvia".into(),
+            hb_baseline: HEARTBEAT_BASELINE,
             trusted_cli: std::sync::RwLock::new(Vec::new()),
             allowlist_path: std::path::PathBuf::from("/tmp/exvia-agent-test-unused"),
             seen_tickets: std::sync::Mutex::new(HashMap::new()),
@@ -2895,5 +3581,204 @@ mod tests {
         assert!(output.contains("timed out"), "missing notice: {output}");
         assert_eq!(close_code, Some(124), "timeout must report 124");
         task.await.unwrap().unwrap();
+    }
+
+    // exec stdin 转发：Data 帧写入子进程 stdin，Ctrl{StdinEof} 传播 EOF（ssh 语义），
+    // cat 收到 EOF 回显后退出 0，退出码随 Close 回传
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exec_session_forwards_stdin_and_eof() {
+        let (session_io, mut peer) = tokio::io::duplex(256 * 1024);
+        let params = SessionParams {
+            cmd: Some("cat".into()),
+            ..Default::default()
+        };
+        let task = tokio::spawn(async move { exec_session(session_io, &params).await });
+
+        // 先送一条输入验证通路，随后 stdin EOF（Ctrl{StdinEof}）
+        write_frame(&mut peer, &Frame::data(b"__EXVIA_EXEC_STDIN__\n".to_vec()))
+            .await
+            .unwrap();
+        write_frame(&mut peer, &Frame::ctrl(&CtrlMsg::StdinEof).unwrap())
+            .await
+            .unwrap();
+
+        // 持续读输出直到 Close：EOF 没有传播到子进程的话这里会超时
+        let mut output: Vec<u8> = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let close_code = loop {
+            let frame = tokio::time::timeout_at(deadline, read_frame(&mut peer))
+                .await
+                .expect("exec session must end after stdin EOF (child never exited)")
+                .unwrap()
+                .expect("exec session stream ended without Close");
+            match frame.kind {
+                FrameKind::Data => output.extend(frame.payload),
+                FrameKind::Close => break frame.close_info().unwrap().code,
+                _ => {}
+            }
+        };
+        let output = String::from_utf8_lossy(&output);
+        assert!(
+            output.contains("__EXVIA_EXEC_STDIN__"),
+            "child output missing marker: {output}"
+        );
+        assert_eq!(close_code, Some(0), "cat exits 0 on EOF");
+        task.await.unwrap().unwrap();
+    }
+
+    // PTY 输入背压（粘贴大文本死锁回归）：前台进程不读 stdin 时，tty 输入队列
+    // （raw 模式下硬上界）+ 输入通道（64×8KiB）全部填满后，输入投递只能背压在
+    // 路由任务上。此时输出泵必须持续工作（旧实现主循环卡在 select 臂的 send 里，
+    // 输出在约 1.3s 内断流——out_rx 的 64 个小帧缓冲排空后即死锁），且积压排空后
+    // Close 仍被正常处理、会话收尾。
+    // 子进程脚本：stty raw -echo 后打 READY（保证积压构造前的时序），前 4s 死循环
+    // 打 tick（不碰 stdin，输入积压成立），随后 exec cat 消费积压（路由任务解堵，
+    // 排在积压后的 Close 才可达）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_output_pump_survives_full_input_channel() {
+        const READY: &[u8] = b"__EXVIA_READY__";
+        const TICK: &[u8] = b"__EXVIA_TICK__";
+        let (session_io, peer) = tokio::io::duplex(1024 * 1024);
+        let (mut peer_r, mut peer_w) = tokio::io::split(peer);
+        let params = SessionParams {
+            term: Some("dumb".into()),
+            // stty raw -echo：规范模式遇到超长未换行输入会静默丢弃（写 master
+            // 永不阻塞，背压不成立）且回显灌满输出；raw 模式下输入队列是硬上界
+            // 的小队列，master write 真正阻塞，积压才能成立。READY 标记保证
+            // 先灌输入后积压的时序成立（raw 必须在灌输入之前生效）。
+            pty_command: Some(
+                "stty raw -echo; echo __EXVIA_READY__; while :; do echo __EXVIA_TICK__; sleep 0.02; done & B=$!; sleep 6; kill $B; exec cat > /dev/null"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        let task = tokio::spawn(async move { pty_session(session_io, &params).await });
+
+        // 等 raw 模式生效的就绪标记，再开始灌输入
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let frame = tokio::time::timeout_at(ready_deadline, read_frame(&mut peer_r))
+                .await
+                .expect("pty child must start and signal readiness")
+                .unwrap()
+                .expect("stream ended before readiness marker");
+            if frame.kind == FrameKind::Data
+                && frame.payload.windows(READY.len()).any(|w| w == READY)
+            {
+                break;
+            }
+        }
+
+        // 80×8KiB = 640KiB > 512KiB 输入通道上限：填满通道 + tty 输入队列后
+        // 剩余帧滞留在 duplex 缓冲；Close 排在积压字节之后，只有积压被消化才可达。
+        // duplex 缓冲 1MiB 足够容纳全部写入，测试侧永不阻塞。
+        let chunk = vec![b'.'; 8192];
+        for _ in 0..80 {
+            write_frame(&mut peer_w, &Frame::data(chunk.clone()))
+                .await
+                .unwrap();
+        }
+        write_frame(
+            &mut peer_w,
+            &Frame::close(&CloseInfo {
+                code: Some(0),
+                reason: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let stuffed_at = Instant::now();
+
+        // 读到 Close 为止。判据：积压期内输出必须"连续"——任意相邻 tick 到达
+        // 间隔（含灌完积压到首个 tick）不得超过 3s。旧实现主循环卡在输入 send
+        // 里，输出完全断流，直到 t≈6s 积压被子进程消化后一次性倾泻（断流间隙
+        // ≈6s，断言失败）；新实现输出泵独立运转，tick 每 ~0.1s 一个正常到达。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut output: Vec<u8> = Vec::new();
+        let mut ticks_seen = 0usize;
+        let mut arrivals: Vec<Instant> = Vec::new();
+        let close_code = loop {
+            let frame = tokio::time::timeout_at(deadline, read_frame(&mut peer_r))
+                .await
+                .expect("pty session must end: output pump and Close must survive input backlog")
+                .unwrap()
+                .expect("pty session stream ended without Close");
+            match frame.kind {
+                FrameKind::Data => {
+                    let before = ticks_seen;
+                    ticks_seen += frame
+                        .payload
+                        .windows(TICK.len())
+                        .filter(|w| *w == TICK)
+                        .count();
+                    if ticks_seen > before {
+                        arrivals.push(Instant::now());
+                    }
+                    output.extend(frame.payload);
+                }
+                FrameKind::Close => break frame.close_info().unwrap().code,
+                _ => {}
+            }
+        };
+
+        assert!(
+            ticks_seen >= 10,
+            "expected ticks from the child, got {ticks_seen}"
+        );
+        const STALL_LIMIT: Duration = Duration::from_secs(3);
+        assert!(
+            arrivals[0] - stuffed_at < STALL_LIMIT,
+            "output pump stalled after input backlog formed: first tick {:.2}s after stuffing",
+            (arrivals[0] - stuffed_at).as_secs_f64()
+        );
+        for pair in arrivals.windows(2) {
+            assert!(
+                pair[1] - pair[0] < STALL_LIMIT,
+                "output pump stalled under input backlog: {:.2}s gap between ticks",
+                (pair[1] - pair[0]).as_secs_f64()
+            );
+        }
+        assert_eq!(close_code, Some(0), "Close info code must pass through");
+        task.await.unwrap().unwrap();
+    }
+
+    // 信号收尾链路第一环：SIGTERM/SIGINT 源能在进程内触发（tokio 测试直接向
+    // 自己发 SIGINT，wait() 必须在超时前返回）
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_signal_wait_fires_on_sigint() {
+        let mut sig = ShutdownSignal::new();
+        // 先注册后发送：tokio 注册 handler 后内核默认处置（杀进程）即被替换
+        unsafe { libc::kill(libc::getpid(), libc::SIGINT) };
+        tokio::time::timeout(Duration::from_secs(5), sig.wait())
+            .await
+            .expect("shutdown signal must fire after self-SIGINT");
+    }
+
+    // 信号收尾链路最后一环：停机时运行时撤销会话任务 → ExecKillGuard::drop
+    // 直接对进程组 SIGKILL。复刻 exec_session 的 spawn 结构，drop 守卫后
+    // 子进程组必须消失（无人收尸、监督任务不在场的最坏情形）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exec_kill_guard_drop_terminates_process_group() {
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("30");
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command.spawn().unwrap();
+        let pgid = child.id().unwrap();
+        let guard = ExecKillGuard {
+            pgid,
+            live: Arc::new(AtomicBool::new(true)),
+        };
+        drop(guard);
+
+        // 等待 SIGKILL 生效并收尸；随后组必须已消失（kill(-pgid, 0) 报 ESRCH）
+        let status = child.wait().await.unwrap();
+        assert!(!status.success(), "sleep must be killed by the guard");
+        #[cfg(unix)]
+        {
+            let rc = unsafe { libc::kill(-(pgid as i32), 0) };
+            assert_eq!(rc, -1, "process group must be gone after guard drop");
+        }
     }
 }

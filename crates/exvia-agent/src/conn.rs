@@ -16,6 +16,10 @@ use std::time::Duration;
 use exvia_proto::tls;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+/// 建连总预算：connect_async 内部对 DNS/TCP/TLS/WS 全程无超时，无声丢包
+/// （防火墙静默 DROP）会让调用方挂死；硬上界到点放弃交给上层退避重试。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// 规范化为 wss scheme + 前缀/agent 路径。
 pub fn agent_url(server: &str, ws_prefix: &str) -> anyhow::Result<String> {
     let base = server
@@ -44,17 +48,59 @@ pub async fn connect(
         .clone()
         .into_client_request()
         .map_err(|e| anyhow::anyhow!("build request failed ({url}): {e}"))?;
+    let mut host = request
+        .uri()
+        .host()
+        .ok_or_else(|| anyhow::anyhow!("request uri has no host ({url})"))?
+        .to_string();
+    // IPv6 字面量的 uri host 带 []，拨号前去掉
+    if host.starts_with('[') {
+        host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+    }
+    let port = request.uri().port_u16().unwrap_or(443); // wss 默认端口
+
     let cfg = tls::pinned_client_config(fingerprint)?;
-    let (ws, _resp) = tokio_tungstenite::connect_async_tls_with_config(
+    // DNS+TCP 与 TLS+WS 两段共用同一个 10s 预算
+    let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+
+    // 自己拨 TCP 而非交给 connect_async：给 DNS+TCP 一个硬上界，报错直指防火墙
+    let tcp = tokio::time::timeout_at(deadline, tokio::net::TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "connect timeout after 10s ({url}): check firewall/security group rules for the --server port {port}"
+            )
+        })?
+        .map_err(|e| anyhow::anyhow!("tcp connect failed ({url}): {e}"))?;
+
+    // NODELAY 降低会话首字节延迟；keepalive 是半开连接检测，
+    // 防 NAT/掉电造成的"进程活着但链路已死"
+    let socket = socket2::Socket::from(tcp.into_std()?);
+    socket.set_nonblocking(true)?; // tokio from_std 要求非阻塞
+    socket.set_tcp_nodelay(true)?;
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10));
+    #[cfg(target_os = "linux")]
+    let ka = ka.with_retries(6);
+    socket.set_tcp_keepalive(&ka)?;
+    let stream = tokio::net::TcpStream::from_std(socket.into())?;
+
+    // 在拨好的 TCP 上完成 TLS+WS 升级（指纹固定的 rustls config 原样传入），
+    // 与建连共用同一预算
+    let (ws, _resp) = tokio_tungstenite::client_async_tls_with_config(
         request,
+        stream,
         None,
-        false,
         Some(tokio_tungstenite::Connector::Rustls(Arc::new(
             (*cfg).clone(),
         ))),
     )
     .await
-    .map_err(|e| anyhow::anyhow!("connection failed ({url}): {e}"))?;
+    .map_err(|e| anyhow::anyhow!("tls/ws handshake failed ({url}): {e}"))?;
     Ok(ws)
 }
 

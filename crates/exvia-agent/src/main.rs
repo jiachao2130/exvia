@@ -146,16 +146,18 @@ fn systemd_unit(identity: &PathBuf) -> String {
             .unwrap_or_else(|_| identity.display().to_string())
     };
     let user = current_user();
+    // Restart 用 on-failure：被踢（接管/版本不兼容）按设计以 0 退出等人工处理，
+    // always 会 3 秒拉起，克隆机互踢与升级期重连风暴都停不下来。
     format!(
         r#"[Unit]
-Description=exvia agent
+Description=Host Monitor
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 ExecStart={exe} run --identity {identity}
 User={user}
-Restart=always
+Restart=on-failure
 RestartSec=3
 # hardening: NoNewPrivileges only. exvia is a full operations tool: file transfer
 # and exec must write arbitrary real paths (incl. /home, /etc), so filesystem-wide
@@ -181,6 +183,8 @@ mod tests {
     fn unit_keeps_no_new_privileges_and_drops_protect_system() {
         let unit = systemd_unit(&PathBuf::from("/home/chao/exvia/agent/identity.json"));
         assert!(unit.contains("NoNewPrivileges=true"));
+        // 被踢以 0 退出是设计行为，on-failure 下 systemd 不会把它拉起来
+        assert!(unit.contains("Restart=on-failure"));
         assert!(
             !unit.lines().any(|l| l.starts_with("ProtectSystem")),
             "ProtectSystem directive must be gone (comment may still mention it)"

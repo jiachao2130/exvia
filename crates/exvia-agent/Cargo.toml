@@ -21,6 +21,8 @@ yamux = { workspace = true }
 x25519-dalek = { workspace = true }
 portable-pty = { workspace = true }
 rand = { workspace = true }
+# connect 需要 with_retries（TCP_KEEPCNT）设 keepalive 探测上限
+socket2 = { version = "0.6", features = ["all"] }
 base64 = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }

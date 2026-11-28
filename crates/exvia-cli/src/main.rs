@@ -66,7 +66,8 @@ enum Cmd {
     },
     /// open an interactive shell on the machine
     Shell { machine_id: String },
-    /// run a command on one machine, or on several: `m1,m2,m3` (aliases/ids mixed)
+    /// run a command on one machine, or on several: `m1,m2,m3` (aliases/ids mixed);
+    /// local stdin is forwarded to the remote command
     Exec {
         machine_id: String,
         /// remote command timeout in seconds; agent kills the child and returns 124
@@ -132,7 +133,10 @@ enum Cmd {
         /// session id from `exvia sessions`
         sid: u64,
     },
-    /// manage the trusted CLI allowlist on a machine
+    /// manage the trusted CLI allowlist on a machine (two tiers: enroll-time
+    /// keys and keys added with `trust add --admin` are admin keys and may
+    /// add/remove entries; keys added without --admin are operation keys and
+    /// may run sessions only)
     Trust {
         #[command(subcommand)]
         cmd: TrustCmd,
@@ -183,13 +187,19 @@ enum KnownCmd {
 enum TrustCmd {
     /// show the keys the machine accepts
     List { machine_id: String },
-    /// allow one more CLI public key (current one must already be allowed)
+    /// allow one more CLI public key (current one must already be allowed,
+    /// and must be an admin key to manage the allowlist)
     Add {
         machine_id: String,
         /// CLI ed25519 public key, b64 (from `exvia pubkey` on that machine)
         pubkey: String,
+        /// grant manage rights: the new key may add/remove allowlist entries
+        /// (default: operation key, may run sessions only)
+        #[arg(long)]
+        admin: bool,
     },
-    /// revoke a CLI public key (the last remaining key cannot be removed)
+    /// revoke a CLI public key (the last remaining admin key cannot be removed;
+    /// requires an admin key to run)
     Rm { machine_id: String, pubkey: String },
 }
 
@@ -481,6 +491,10 @@ async fn run(cmd: Cmd) -> anyhow::Result<()> {
             );
             if encrypt {
                 println!("config encrypted with a passphrase; each command will prompt for it");
+                // 与 docs/operations.md 保持一致：sealed 只封会话令牌
+                println!(
+                    "only the session token is encrypted; the identity key stays plaintext in cli-identity.json (protected by file permissions)"
+                );
             }
         }
         Cmd::Pubkey => {
@@ -528,12 +542,14 @@ async fn run(cmd: Cmd) -> anyhow::Result<()> {
                 println!(
                     "{:<34} {:<16} {:<10} {:<8} {:<8} {:<6} {:<12} {:<14} {}",
                     m.machine_id,
-                    m.hostname,
-                    m.os,
-                    m.arch,
-                    m.version,
+                    // 展示边界剥控制字符：agent 上报的字段可能带换行/ESC 注入终端；
+                    // 机器缓存（存储）保持原值不动
+                    exvia_proto::strip_control(&m.hostname),
+                    exvia_proto::strip_control(&m.os),
+                    exvia_proto::strip_control(&m.arch),
+                    exvia_proto::strip_control(&m.version),
                     if m.online { "●" } else { "○" },
-                    m.tags,
+                    exvia_proto::strip_control(&m.tags),
                     by_id
                         .get(&m.machine_id)
                         .map(|v| v.join(","))
@@ -832,19 +848,37 @@ async fn run(cmd: Cmd) -> anyhow::Result<()> {
             println!("session {sid} closed");
         }
         Cmd::Trust { cmd } => {
-            let (machine_id, action, key, verb) = match &cmd {
-                TrustCmd::List { machine_id } => (machine_id.clone(), "list", None, "allowlist"),
-                TrustCmd::Add { machine_id, pubkey } => {
-                    (machine_id.clone(), "add", Some(pubkey.clone()), "added")
+            // admin 只对 add 有意义：true → trust_admin=Some(true) 提为管理钥，
+            // false/缺省 → 不带该字段，agent 按操作钥收
+            let (machine_id, action, key, admin, verb) = match &cmd {
+                TrustCmd::List { machine_id } => {
+                    (machine_id.clone(), "list", None, false, "allowlist")
                 }
-                TrustCmd::Rm { machine_id, pubkey } => {
-                    (machine_id.clone(), "rm", Some(pubkey.clone()), "removed")
-                }
+                TrustCmd::Add {
+                    machine_id,
+                    pubkey,
+                    admin,
+                } => (
+                    machine_id.clone(),
+                    "add",
+                    Some(pubkey.clone()),
+                    *admin,
+                    "added",
+                ),
+                TrustCmd::Rm { machine_id, pubkey } => (
+                    machine_id.clone(),
+                    "rm",
+                    Some(pubkey.clone()),
+                    false,
+                    "removed",
+                ),
             };
             let machine_id = resolve_machine(&machine_id)?;
             let cfg = config::ClientConfig::load()?;
             let (conn, _) = client::connect_and_login(&cfg).await?;
-            let keys = conn.trust(&machine_id, action, key.as_deref()).await?;
+            let keys = conn
+                .trust(&machine_id, action, key.as_deref(), admin)
+                .await?;
             match verb {
                 "allowlist" => {
                     if keys.is_empty() {

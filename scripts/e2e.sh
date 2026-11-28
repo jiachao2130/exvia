@@ -26,6 +26,10 @@ unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME
 # 运行环境的登录 shell 配置变化（个别 shell 配置会忽略 EOF，会话不退出）
 export SHELL=/bin/bash
 
+# 大量既有会话依赖旧的静默首连，整体放行首见 agent；锚定与首见拒绝的专项
+# 用例再对单条命令置空此变量，走真实的首见判定
+export EXVIA_ACCEPT_FIRST_SEEN=1
+
 PORT="${PORT:-28443}"
 METRICS_PORT="${METRICS_PORT:-28444}"
 DIR="${DIR:-$(mktemp -d /tmp/exvia-e2e-XXXXXX)}"
@@ -40,7 +44,8 @@ HOME_B="$DIR/home-bob"
 HOME_E="$DIR/home-eve"
 HOME_X="$DIR/home-scratch"        # scratch HOME for failure checks
 HOME_T="$DIR/home-trust"          # key added through the trust session
-mkdir -p "$DATA" "$AGENT_DIR" "$HOME_A" "$HOME_B" "$HOME_E" "$HOME_X" "$HOME_T"
+HOME_K="$DIR/home-firstseen"      # fresh HOME for the first-seen refusal check
+mkdir -p "$DATA" "$AGENT_DIR" "$HOME_A" "$HOME_B" "$HOME_E" "$HOME_X" "$HOME_T" "$HOME_K"
 
 RELAY_LOG="$DIR/relay.log"
 AGENT_LOG="$DIR/agent.log"
@@ -823,6 +828,21 @@ mode=$(stat -c '%a' "$AGENT_DIR/trusted-cli.json" 2>/dev/null || stat -f '%Lp' "
 [[ $mode == "600" ]] || rc=1
 record "trust add lets a new CLI in without restarting the agent" $rc "mode=$mode"
 
+# ---------- two-tier allowlist: an operation key cannot manage it ----------
+# KEY_T was added without --admin, so it may run sessions but must not add/rm;
+# both attempts must be refused with the admin-key reason and leave the
+# allowlist byte-identical
+rc=0
+KEY_X=$(cli "$HOME_X" pubkey) || rc=1
+list_before=$(cli "$HOME_A" trust list "$MID") || rc=1
+cli "$HOME_T" trust add "$MID" "$KEY_X" >"$DIR/t28b-add.out" 2>&1 && rc=1
+grep -qi "admin key" "$DIR/t28b-add.out" || rc=1
+cli "$HOME_T" trust rm "$MID" "$KEY_A" >"$DIR/t28b-rm.out" 2>&1 && rc=1
+grep -qi "admin key" "$DIR/t28b-rm.out" || rc=1
+list_after=$(cli "$HOME_A" trust list "$MID") || rc=1
+[[ "$list_before" == "$list_after" ]] || rc=1
+record "operation key cannot add or rm allowlist entries (two-tier)" $rc
+
 rc=0
 cli "$HOME_A" trust rm "$MID" "$KEY_T" >"$DIR/t29-rm.out" 2>&1 || rc=1
 cli "$HOME_T" exec "$MID" -- /bin/echo should-not-run >"$DIR/t29-after.out" 2>&1 && rc=1
@@ -1203,8 +1223,8 @@ FS1=$(first_seen_of "$MID2")
 # 幂等：同钥重复预置 → already anchored，退出码 0
 cli "$HOME_A" known add "$MID2_ANCH" "$KEY2_ANCH" >"$DIR/t48-add2.out" 2>&1 || rc=1
 grep -q 'already anchored' "$DIR/t48-add2.out" || rc=1
-# 预置后首连成功
-cli "$HOME_A" exec m-two -- /bin/echo anchored-ok >"$DIR/t48-exec.out" 2>&1 || rc=1
+# 预置后首连成功；此条置空放行开关，证明会话靠锚定（而非全局放行）通过
+EXVIA_ACCEPT_FIRST_SEEN= cli "$HOME_A" exec m-two -- /bin/echo anchored-ok >"$DIR/t48-exec.out" 2>&1 || rc=1
 grep -q 'anchored-ok' "$DIR/t48-exec.out" || rc=1
 # 首连没有改写记录：first_seen 仍是预置时刻的值（TOFU 路径会以会话时刻重写）
 FS2=$(first_seen_of "$MID2")
@@ -1231,6 +1251,26 @@ done
 (( ok == 1 )) || rc=1
 grep -q 'recovered' "$DIR/t49-ok.out" || rc=1
 record "a wrong preset key is rejected on first contact, known rm recovers" $rc
+
+# ---------- 首见未锚定即拒（新默认）：必须报 known add 指引且不写台账 ----------
+# 全新 HOME、未预置锚、放行开关未设（置空视为未设）：首条会话必须失败。新 CLI 的
+# 公钥先加进 agent 白名单，否则 agent 在票据验签处就拒（SessionFailed），轮不到
+# CLI 侧的首见判定。
+rc=0
+KEY_K=$(cli "$HOME_K" pubkey) || rc=1
+cli "$HOME_A" trust add "$MID" "$KEY_K" >"$DIR/t50-trust.out" 2>&1 || rc=1
+cli "$HOME_K" login --server "$SERVER" --fingerprint "$FP" --token "$NEW_TOKEN" \
+    --ws-prefix "$WS_PREFIX" >"$DIR/t50-login.log" 2>&1 || rc=1
+EXVIA_ACCEPT_FIRST_SEEN= cli "$HOME_K" exec "$MID" -- /bin/echo should-not-run \
+    >"$DIR/t50-exec.out" 2>"$DIR/t50-exec.err" && rc=1
+grep -qi 'known add' "$DIR/t50-exec.err" "$DIR/t50-exec.out" || rc=1
+grep -q 'should-not-run' "$DIR/t50-exec.out" "$DIR/t50-exec.err" && rc=1
+# 拒绝路径不得写 known_agents.json（cfgdir 探针同 t48）
+cfgdir_k="$HOME_K/Library/Application Support/exvia"
+[[ -d "$HOME_K/.config/exvia" ]] && cfgdir_k="$HOME_K/.config/exvia"
+[[ ! -e "$cfgdir_k/known_agents.json" ]] || rc=1
+cli "$HOME_A" trust rm "$MID" "$KEY_K" >/dev/null 2>&1 || rc=1
+record "first contact without an anchor is refused and hints at known add" $rc
 
 # ---------- results ----------
 echo

@@ -32,10 +32,19 @@ use crate::config::ClientConfig;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const INVITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 建连（DNS+TCP+TLS+WS 升级）总时限：design.md 承诺建连 10 秒，链路被防火墙
+/// 丢弃时不该无限挂起
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 等待会话流的单次出队上限：超时后回头查错拿暂存区（别的会话可能刚存入自己的流）
 const STREAM_POLL: Duration = Duration::from_millis(250);
-/// 已认证 CLI 连接的空闲心跳：30s 一帧 CliHeartbeat，与 agent 心跳同节奏
+/// -R 分流试探 8B sid 前导的窗口。回程流的前导由 relay 开流后立刻写入，与流开帧
+/// 同一连接紧随到达；普通会话流在 CLI 发出 msg1 之前不可能有数据（agent 要先收到
+/// 握手首帧才回写）。窗口只需盖住任务调度延迟，取小值让混用 -L/-R 时普通会话
+/// 建流几乎无感。窗口耗尽仍无字节即判定无前导。
+const REVERSE_PEEK: Duration = Duration::from_millis(100);
+/// 已认证 CLI 连接的空闲心跳：30s 一帧 CliHeartbeat，与 agent 心跳同量级
 /// （relay 侧 90s 无入站帧即判闲）。relay 收到任何入站帧都续期，本帧无应答。
+/// 操作员会话流量非集群信标，刻意不抖动。
 const CLI_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 // 共用一把锁，避免「查 inbox 未命中 -> 注册 waiter」之间到达的响应丢失
@@ -58,6 +67,10 @@ struct Inner {
     stray_streams: tokio::sync::Mutex<HashMap<String, exvia_proto::noise::NoiseStream<MuxStream>>>,
     router: tokio::sync::Mutex<Router>,
     inbox_notify: Notify,
+    /// -R 反向路由表（键 = 控制会话 sid）：入向分流据此识别回程流。
+    reverse_routes: std::sync::Mutex<HashMap<u64, ReverseRoute>>,
+    /// -R 回程流的独立队列：与普通会话队列互不出队，混用 -L/-R 不再互相抢流。
+    reverse_streams: Arc<ReverseStreamQueue>,
 }
 
 #[derive(Clone)]
@@ -99,44 +112,43 @@ pub async fn connect_and_login(
         .into_client_request()
         .map_err(|e| anyhow::anyhow!("failed to build request ({url}): {e}"))?;
     let cfg = exvia_proto::tls::pinned_client_config(&config.fingerprint)?;
-    let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+    let attempt = tokio_tungstenite::connect_async_tls_with_config(
         request,
         None,
         false,
         Some(tokio_tungstenite::Connector::Rustls(Arc::new(
             (*cfg).clone(),
         ))),
-    )
-    .await
-    .map_err(|e| {
-        // 前缀不匹配时中继会把它当普通页面返回 200，原始报错只说 "HTTP error: 200 OK"，
-        // 对使用者毫无指向性；这里点明真正的原因。
-        let hint = match &e {
-            tokio_tungstenite::tungstenite::Error::Http(resp) if resp.status().as_u16() == 200 => {
-                format!(
-                    " (relay returned a plain page for {url}: check that --ws-prefix matches the relay)"
-                )
-            }
-            _ => String::new(),
-        };
-        anyhow::anyhow!("connection failed ({url}): {e}{hint}")
-    })?;
+    );
+    let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, attempt)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "connection to {url} timed out after {}s; check firewall/security-group rules and the --server port",
+                CONNECT_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|e| {
+            // 前缀不匹配时中继会把它当普通页面返回 200，原始报错只说 "HTTP error: 200 OK"，
+            // 对使用者毫无指向性；这里点明真正的原因。
+            let hint = match &e {
+                tokio_tungstenite::tungstenite::Error::Http(resp)
+                    if resp.status().as_u16() == 200 =>
+                {
+                    format!(
+                        " (relay returned a plain page for {url}: check that --ws-prefix matches the relay)"
+                    )
+                }
+                _ => String::new(),
+            };
+            anyhow::anyhow!("connection failed ({url}): {e}{hint}")
+        })?;
 
     let (incoming_tx, incoming_rx) = mpsc::unbounded_channel::<String>();
     let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel::<String>();
     let adapter = TungWs::new(ws, incoming_tx, outgoing_rx);
     let mux = Mux::new(adapter, yamux::Mode::Server);
     let streams = Arc::new(StreamQueue::new());
-    {
-        let streams = streams.clone();
-        // 回调是同步的、push 是 async，必须 spawn，否则流会被 drop（yamux 回 RST）
-        exvia_proto::mux::spawn_inbound_driver(mux, move |s: MuxStream| {
-            let streams = streams.clone();
-            tokio::spawn(async move {
-                streams.push(s).await;
-            });
-        });
-    }
 
     let identity = exvia_proto::Identity::import_parts(&config.ed_seed_b64, &config.x25519_b64)?;
     let conn = Connection {
@@ -151,8 +163,21 @@ pub async fn connect_and_login(
                 inbox: VecDeque::new(),
             }),
             inbox_notify: Notify::new(),
+            reverse_routes: std::sync::Mutex::new(HashMap::new()),
+            reverse_streams: Arc::new(ReverseStreamQueue::new()),
         }),
     };
+    {
+        // 入向流先按 sid 前导分流（见 route_inbound_stream）；回调是同步的，
+        // 分流是 async，必须 spawn，否则流会被 drop（yamux 回 RST）
+        let inner = conn.inner.clone();
+        exvia_proto::mux::spawn_inbound_driver(mux, move |s: MuxStream| {
+            let inner = inner.clone();
+            tokio::spawn(async move {
+                route_inbound_stream(inner, s).await;
+            });
+        });
+    }
     // 按 sid 把会话响应交给对应等待者，避免并发建会话时互相抢响应
     let ri = conn.inner.clone();
     tokio::spawn(async move {
@@ -206,7 +231,9 @@ pub async fn connect_and_login(
             });
             Ok((conn, session_token))
         }
-        RelayToCli::LoginErr { reason } => anyhow::bail!("login failed: {reason}"),
+        RelayToCli::LoginErr { reason } => {
+            anyhow::bail!("login failed: {}", exvia_proto::strip_control(&reason))
+        }
         other => anyhow::bail!("unexpected message during login: {other:?}"),
     }
 }
@@ -254,7 +281,9 @@ impl Connection {
         send_json(&self.inner.outgoing_tx, &CliToRelay::ListMachines);
         match self.wait_control().await? {
             RelayToCli::MachineList { machines } => Ok(machines),
-            RelayToCli::Error { reason } => anyhow::bail!("{reason}"),
+            RelayToCli::Error { reason } => {
+                anyhow::bail!("{}", exvia_proto::strip_control(&reason))
+            }
             other => anyhow::bail!("unexpected message: {other:?}"),
         }
     }
@@ -264,22 +293,27 @@ impl Connection {
         send_json(&self.inner.outgoing_tx, &CliToRelay::CloseSession { sid });
         match self.wait_session(sid).await? {
             RelayToCli::SessionClosed { .. } => Ok(()),
-            RelayToCli::Error { reason } => anyhow::bail!(reason),
+            RelayToCli::Error { reason } => {
+                anyhow::bail!("{}", exvia_proto::strip_control(&reason))
+            }
             other => anyhow::bail!("unexpected message while closing session: {other:?}"),
         }
     }
 
     /// 维护被控端的可信 CLI 白名单。
-    /// 授权来自票据本身：只有白名单内的 CLI 能签出通过验签的票据。
+    /// 授权来自票据本身：只有白名单内的管理钥能改白名单（add/rm），
+    /// 操作钥只能 list；`admin` 只对 add 有意义，把新钥提为管理钥。
     pub async fn trust(
         &self,
         machine_id: &str,
         action: &str,
         key: Option<&str>,
+        admin: bool,
     ) -> anyhow::Result<Vec<String>> {
         let params = SessionParams {
             trust_action: Some(action.to_string()),
             trust_key: key.map(str::to_string),
+            trust_admin: admin.then_some(true),
             ..Default::default()
         };
         let mut noise = self
@@ -299,8 +333,11 @@ impl Connection {
                     let info = frame.close_info()?;
                     anyhow::bail!(
                         "{}",
-                        info.reason
-                            .unwrap_or_else(|| "agent rejected the request".into())
+                        exvia_proto::strip_control(
+                            info.reason
+                                .as_deref()
+                                .unwrap_or("agent rejected the request")
+                        )
                     );
                 }
                 _ => {}
@@ -312,7 +349,9 @@ impl Connection {
         send_json(&self.inner.outgoing_tx, &CliToRelay::ListSessions);
         match self.wait_control().await? {
             RelayToCli::SessionList { sessions } => Ok(sessions),
-            RelayToCli::Error { reason } => anyhow::bail!("{reason}"),
+            RelayToCli::Error { reason } => {
+                anyhow::bail!("{}", exvia_proto::strip_control(&reason))
+            }
             other => anyhow::bail!("unexpected message: {other:?}"),
         }
     }
@@ -321,7 +360,9 @@ impl Connection {
         send_json(&self.inner.outgoing_tx, &CliToRelay::Logout);
         match self.wait_control().await? {
             RelayToCli::LogoutOk => Ok(()),
-            RelayToCli::Error { reason } => anyhow::bail!("{reason}"),
+            RelayToCli::Error { reason } => {
+                anyhow::bail!("{}", exvia_proto::strip_control(&reason))
+            }
             other => anyhow::bail!("unexpected message during logout: {other:?}"),
         }
     }
@@ -381,9 +422,11 @@ impl Connection {
             RelayToCli::SessionReady { sid, peer_pub } => (sid, peer_pub),
             // 中继失败路径带精确原因，透出给用户
             RelayToCli::SessionFailed { reason, .. } => {
-                anyhow::bail!("session not ready: {reason}")
+                anyhow::bail!("session not ready: {}", exvia_proto::strip_control(&reason))
             }
-            RelayToCli::Error { reason } => anyhow::bail!(reason),
+            RelayToCli::Error { reason } => {
+                anyhow::bail!("{}", exvia_proto::strip_control(&reason))
+            }
             other => anyhow::bail!("session not ready: unexpected message {other:?}"),
         };
         if ready_sid != sid {
@@ -520,10 +563,34 @@ impl Connection {
             ..Default::default()
         };
         // 拿回 sid：agent 卡死时可请中继撤销桥接，不留悬挂会话
-        let (mut noise, _, sid) = self
+        let (noise, _, sid) = self
             .open_session_peer(machine_id, SessionKind::Exec, params)
             .await?;
-        let read_all = async {
+
+        // 本地 stdin 转发（ssh 语义：tty 与管道都转，EOF 传播为输入半关闭）。
+        // 阻塞读放独立线程、经 channel 交回主任务。只对单目标转发：批量时多个
+        // 会话线程会互相抢 stdin 字节，维持不读的旧行为反而可预期。
+        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        if label.is_none() {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = [0u8; 4096];
+                let mut stdin = std::io::stdin();
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stdin_tx.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let run = async {
+            use std::io::Write;
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
             let mut exit_code: i32 = -1;
@@ -535,33 +602,67 @@ impl Connection {
                 ),
                 None => (None, None),
             };
-            while let Some(frame) = read_frame(&mut noise).await? {
-                match frame.kind {
-                    FrameKind::Data => {
-                        let Some((&mark, body)) = frame.payload.split_first() else {
-                            continue;
-                        };
-                        use std::io::Write;
-                        let wrote = if mark == 0 {
-                            match out_p.as_mut() {
-                                Some(p) => p.push(body),
-                                None => stdout.write_all(body).and_then(|_| stdout.flush()),
-                            }
-                        } else {
-                            match err_p.as_mut() {
-                                Some(p) => p.push(body),
-                                None => stderr.write_all(body).and_then(|_| stderr.flush()),
-                            }
-                        };
-                        wrote?;
-                    }
-                    FrameKind::Ctrl => {}
-                    FrameKind::Shutdown => {}
-                    FrameKind::Close => {
-                        let info = frame.close_info()?;
-                        exit_code = info.code.unwrap_or(-1);
+            // 读泵任务化（cancel-safe）：select 取消不得丢已消费的帧字节
+            let (mut noise_r, mut noise_w) = tokio::io::split(noise);
+            let (frames_tx, mut frames_rx) = mpsc::channel::<Frame>(16);
+            tokio::spawn(async move {
+                while let Ok(Some(f)) = read_frame(&mut noise_r).await {
+                    if frames_tx.send(f).await.is_err() {
                         break;
                     }
+                }
+            });
+            let mut stdin_open = label.is_none();
+            let mut unknown_ctrl_warned = false;
+            loop {
+                tokio::select! {
+                    chunk = stdin_rx.recv(), if stdin_open => match chunk {
+                        Some(data) => {
+                            write_frame(&mut noise_w, &Frame::data(data)).await?;
+                        }
+                        None => {
+                            // 本地 EOF：向远端传播输入半关闭，`cat` 这类命令按
+                            // ssh 语义收尾；本端继续读输出直到会话结束
+                            stdin_open = false;
+                            let _ = write_frame(&mut noise_w, &Frame::ctrl(&CtrlMsg::StdinEof)?)
+                                .await;
+                        }
+                    },
+                    frame = frames_rx.recv() => match frame {
+                        None => break,
+                        Some(Frame { kind: FrameKind::Data, payload }) => {
+                            let Some((&mark, body)) = payload.split_first() else {
+                                continue;
+                            };
+                            let wrote = if mark == 0 {
+                                match out_p.as_mut() {
+                                    Some(p) => p.push(body),
+                                    None => stdout.write_all(body).and_then(|_| stdout.flush()),
+                                }
+                            } else {
+                                match err_p.as_mut() {
+                                    Some(p) => p.push(body),
+                                    None => stderr.write_all(body).and_then(|_| stderr.flush()),
+                                }
+                            };
+                            wrote?;
+                        }
+                        Some(Frame { kind: FrameKind::Ctrl, payload }) => {
+                            if matches!(
+                                serde_json::from_slice::<CtrlMsg>(&payload),
+                                Ok(CtrlMsg::Unknown)
+                            ) {
+                                warn_unknown_ctrl(&mut unknown_ctrl_warned);
+                            }
+                        }
+                        Some(Frame { kind: FrameKind::Shutdown, .. }) => {}
+                        Some(Frame { kind: FrameKind::Close, payload }) => {
+                            let info = serde_json::from_slice::<CloseInfo>(&payload)
+                                .unwrap_or_default();
+                            exit_code = info.code.unwrap_or(-1);
+                            break;
+                        }
+                    },
                 }
             }
             // 会话正常结束才收尾：残余的不带换行行也补上前缀输出
@@ -579,7 +680,7 @@ impl Connection {
             Some(secs) => {
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(secs.saturating_add(5)),
-                    read_all,
+                    run,
                 )
                 .await
                 {
@@ -590,7 +691,7 @@ impl Connection {
                     }
                 }
             }
-            None => read_all.await,
+            None => run.await,
         };
         if timed_out {
             let _ = self.close_session(sid).await;
@@ -660,6 +761,7 @@ impl Connection {
             let mut stdout = std::io::stdout();
             let mut exit_code: i32 = -1;
             let mut stdin_open = true;
+            let mut unknown_ctrl_warned = false;
             let (mut noise_r, mut noise_w) = tokio::io::split(noise);
             let (frames_tx, mut frames_rx) = mpsc::channel::<Frame>(16);
             tokio::spawn(async move {
@@ -692,7 +794,14 @@ impl Connection {
                             exit_code = info.code.unwrap_or(-1);
                             break;
                         }
-                        Some(Frame { kind: FrameKind::Ctrl, .. }) => {}
+                        Some(Frame { kind: FrameKind::Ctrl, payload }) => {
+                            if matches!(
+                                serde_json::from_slice::<CtrlMsg>(&payload),
+                                Ok(CtrlMsg::Unknown)
+                            ) {
+                                warn_unknown_ctrl(&mut unknown_ctrl_warned);
+                            }
+                        }
                         Some(Frame { kind: FrameKind::Shutdown, .. }) => {} // pty 输入不支持半关闭
                     },
                     _ = async {
@@ -820,7 +929,7 @@ impl Connection {
                 },
                 FrameKind::Close => anyhow::bail!(
                     "agent rejected the transfer: {}",
-                    frame.close_info()?.reason.unwrap_or_default()
+                    exvia_proto::strip_control(&frame.close_info()?.reason.unwrap_or_default())
                 ),
                 _ => anyhow::bail!("unexpected frame during resume handshake"),
             }
@@ -867,7 +976,7 @@ impl Connection {
                             let info = frame.close_info()?;
                             anyhow::bail!(
                                 "agent rejected the transfer: {}",
-                                info.reason.unwrap_or_default()
+                                exvia_proto::strip_control(&info.reason.unwrap_or_default())
                             );
                         }
                         _ => {}
@@ -888,7 +997,7 @@ impl Connection {
                 }
                 anyhow::bail!(
                     "agent verification failed: {}",
-                    info.reason.unwrap_or_default()
+                    exvia_proto::strip_control(&info.reason.unwrap_or_default())
                 );
             }
         }
@@ -965,7 +1074,7 @@ impl Connection {
                 },
                 FrameKind::Close => anyhow::bail!(
                     "agent aborted: {}",
-                    frame.close_info()?.reason.unwrap_or_default()
+                    exvia_proto::strip_control(&frame.close_info()?.reason.unwrap_or_default())
                 ),
                 _ => anyhow::bail!("unexpected frame during resume handshake"),
             };
@@ -1050,6 +1159,7 @@ impl Connection {
         let mut chunk_index: u64 = 0;
         // 校验失败与断流要区别对待：前者分片已不可信，后者才值得留给 --resume。
         let mut corrupt = false;
+        let mut unknown_ctrl_warned = false;
         let result: anyhow::Result<()> = loop {
             let Some(frame) = read_frame(&mut noise).await? else {
                 break Err(anyhow::anyhow!("agent closed during transfer"));
@@ -1073,6 +1183,7 @@ impl Connection {
                         }
                         break Ok(());
                     }
+                    CtrlMsg::Unknown => warn_unknown_ctrl(&mut unknown_ctrl_warned),
                     _ => {}
                 },
                 FrameKind::Data => {
@@ -1091,7 +1202,7 @@ impl Connection {
                     let info = frame.close_info()?;
                     break Err(anyhow::anyhow!(
                         "agent aborted: {}",
-                        info.reason.unwrap_or_default()
+                        exvia_proto::strip_control(&info.reason.unwrap_or_default())
                     ));
                 }
                 FrameKind::Shutdown => {} // 文件会话以 Eof/Close 划界
@@ -1272,7 +1383,7 @@ impl Connection {
                 if info.code != Some(0) {
                     anyhow::bail!(
                         "agent rejected the transfer: {}",
-                        info.reason.unwrap_or_default()
+                        exvia_proto::strip_control(&info.reason.unwrap_or_default())
                     );
                 }
                 break;
@@ -1341,7 +1452,10 @@ impl Connection {
             &mut warn,
             // 保留既有语义：reason 透传给操作者；Close 载荷解析失败则以解析错误收尾
             |frame| match frame.close_info() {
-                Ok(info) => anyhow::anyhow!("agent aborted: {}", info.reason.unwrap_or_default()),
+                Ok(info) => anyhow::anyhow!(
+                    "agent aborted: {}",
+                    exvia_proto::strip_control(&info.reason.unwrap_or_default())
+                ),
                 Err(e) => e.into(),
             },
         )
@@ -1405,9 +1519,23 @@ impl Connection {
         let mut reverses: Vec<ReverseSetup> = Vec::new();
         for spec in r_specs {
             match self.setup_reverse(machine_id, spec).await {
-                Ok(r) => reverses.push(r),
+                Ok(r) => {
+                    // 登记反向路由表：agent 绑定完成后回程流随时可能到达，
+                    // 入向分流（route_inbound_stream）据此识别
+                    lock_routes(&self.inner).insert(
+                        r.sid,
+                        ReverseRoute {
+                            agent_pub: r.agent_pub.clone(),
+                            target_host: r.target_host.clone(),
+                            target_port: r.target_port,
+                        },
+                    );
+                    reverses.push(r);
+                }
                 Err(e) => {
                     // 其余已建的不留悬挂：-R 控制会话逐个请中继撤销；-L 监听随 drop 关闭
+                    let sids: Vec<u64> = reverses.iter().map(|r| r.sid).collect();
+                    self.reverse_routes_unregister(&sids);
                     for r in &reverses {
                         let _ = self.close_session(r.sid).await;
                     }
@@ -1437,6 +1565,7 @@ impl Connection {
                 run_local_forward(conn, &machine_id, listener, &target_host, target_port).await
             });
         }
+        let reverse_sids: Vec<u64> = reverses.iter().map(|r| r.sid).collect();
         if !reverses.is_empty() {
             let conn = self.clone();
             set.spawn(run_reverse_dispatcher(conn, reverses));
@@ -1448,7 +1577,16 @@ impl Connection {
             None => Ok(()),
         };
         set.abort_all();
+        // 摘掉反向路由表：此后到达的回程流由分流器直接丢弃
+        self.reverse_routes_unregister(&reverse_sids);
         result
+    }
+
+    fn reverse_routes_unregister(&self, sids: &[u64]) {
+        let mut routes = lock_routes(&self.inner);
+        for sid in sids {
+            routes.remove(sid);
+        }
     }
 }
 
@@ -1493,32 +1631,92 @@ struct ReverseSetup {
     noise: exvia_proto::noise::NoiseStream<MuxStream>,
 }
 
-/// 入站回程流的路由表项：分发器按 sid 前导精确路由
+/// 入向回程流的路由表项：分流器按 sid 前导精确路由（sid 是路由表键，表项不用带）
+#[derive(Clone)]
 struct ReverseRoute {
-    sid: u64,
     agent_pub: String,
     target_host: String,
     target_port: u16,
 }
 
-/// 所有 -R 共用一个入站流分发器：统一从流队列出队，再交给 pump_reverse_stream
-/// 按 sid 前导路由。两个 -R 并存时不能各自出队——会互相抢走对方会话的回程流。
+/// -R 回程流的独立队列：元素带分流时已命中的路由，分发器只从这里出队。
+/// 独立于普通会话队列是混用 -L/-R 的竞争根因解法：旧实现 -R 分发器常驻
+/// `streams.pop()`，会把 -L 的会话流抢走（notify_one 只唤醒最早等待者）。
+struct ReverseStreamQueue {
+    q: tokio::sync::Mutex<VecDeque<(MuxStream, ReverseRoute)>>,
+    notify: Notify,
+}
+
+impl ReverseStreamQueue {
+    fn new() -> Self {
+        Self {
+            q: tokio::sync::Mutex::new(VecDeque::new()),
+            notify: Notify::new(),
+        }
+    }
+    /// 取消安全：锁内同步 pop，取消只会原样睡回。
+    async fn pop(&self) -> (MuxStream, ReverseRoute) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            if let Some(item) = self.q.lock().await.pop_front() {
+                return item;
+            }
+            notified.await;
+        }
+    }
+    async fn push(&self, s: MuxStream, r: ReverseRoute) {
+        self.q.lock().await.push_back((s, r));
+        self.notify.notify_one();
+    }
+}
+
+/// 入向流分流：-R 在册时先试探 8B sid 前导（relay 只给回程流写前导，普通会话流
+/// 在 CLI 发出 msg1 前不可能有数据），命中的进 -R 独立队列，否则进普通会话队列。
+/// 前导在此消费，`open_session_peer` 本就不读前导，流程不变。
+async fn route_inbound_stream(inner: Arc<Inner>, stream: MuxStream) {
+    let has_reverse = !lock_routes(&inner).is_empty();
+    if !has_reverse {
+        inner.streams.push(stream).await;
+        return;
+    }
+    let mut stream = stream;
+    use tokio::io::AsyncReadExt;
+    let mut sid_buf = [0u8; 8];
+    // 窗口耗尽仍无字节（或对端断开）＝无前导：按普通会话流处理；断开的流出队后
+    // 握手自然失败，与旧语义一致。前导可能分片到店的残余风险接受：8B 与流开帧
+    // 同连接按序到达，100ms 覆盖不到的只有极端拥塞链路。
+    match tokio::time::timeout(REVERSE_PEEK, stream.read_exact(&mut sid_buf)).await {
+        Ok(Ok(_)) => {}
+        _ => {
+            inner.streams.push(stream).await;
+            return;
+        }
+    }
+    let route = lock_routes(&inner)
+        .get(&u64::from_be_bytes(sid_buf))
+        .cloned();
+    // 不在册的回程流：转发已收摊，丢弃（与旧 pump_reverse_stream 行为一致）
+    if let Some(r) = route {
+        inner.reverse_streams.push(stream, r).await;
+    }
+}
+
+// 锁中毒只影响本连接，按仓库惯例 into_inner 继续用
+fn lock_routes(inner: &Inner) -> std::sync::MutexGuard<'_, HashMap<u64, ReverseRoute>> {
+    inner
+        .reverse_routes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// 所有 -R 共用一个回程流分发器：只吃 -R 独立队列（分流由 route_inbound_stream
+/// 在入向到达时完成）。控制流断开即退出，交给 forward_multi 收摊。
 async fn run_reverse_dispatcher(
     conn: Connection,
     reverses: Vec<ReverseSetup>,
 ) -> anyhow::Result<()> {
     let (ctrl_gone_tx, mut ctrl_gone_rx) = mpsc::channel::<()>(1);
-    let routes: Arc<Vec<ReverseRoute>> = Arc::new(
-        reverses
-            .iter()
-            .map(|r| ReverseRoute {
-                sid: r.sid,
-                agent_pub: r.agent_pub.clone(),
-                target_host: r.target_host.clone(),
-                target_port: r.target_port,
-            })
-            .collect(),
-    );
     for r in reverses {
         let tx = ctrl_gone_tx.clone();
         tokio::spawn(async move {
@@ -1535,9 +1733,9 @@ async fn run_reverse_dispatcher(
     loop {
         tokio::select! {
             _ = ctrl_gone_rx.recv() => break,
-            stream = inner.streams.pop() => {
+            (stream, route) = inner.reverse_streams.pop() => {
                 n_conn += 1;
-                tokio::spawn(pump_reverse_stream(inner.clone(), stream, routes.clone(), n_conn));
+                tokio::spawn(pump_reverse_stream(inner.clone(), stream, route, n_conn));
             }
         }
     }
@@ -1579,7 +1777,10 @@ impl Connection {
                 }
                 FrameKind::Close => {
                     let info = frame.close_info()?;
-                    anyhow::bail!("agent bind failed: {}", info.reason.unwrap_or_default());
+                    anyhow::bail!(
+                        "agent bind failed: {}",
+                        exvia_proto::strip_control(&info.reason.unwrap_or_default())
+                    );
                 }
                 _ => {}
             }
@@ -1637,26 +1838,14 @@ fn parse_reverse_spec(spec: &str) -> anyhow::Result<(String, u16, String, u16)> 
     Ok((bind_addr, bind_port, target_host.to_string(), target_port))
 }
 
+/// -R 回程流的桥接：sid 路由与 8B 前导消费已在入向分流完成，这里只做
+/// 握手 + TOFU + 拨目标。
 async fn pump_reverse_stream(
     inner: Arc<Inner>,
     stream: MuxStream,
-    routes: Arc<Vec<ReverseRoute>>,
+    route: ReverseRoute,
     n: usize,
 ) -> anyhow::Result<()> {
-    use tokio::io::AsyncReadExt;
-    let mut stream = stream;
-    let mut sid_buf = [0u8; 8];
-    if tokio::time::timeout(INVITE_TIMEOUT, stream.read_exact(&mut sid_buf))
-        .await
-        .is_err()
-    {
-        return Ok(()); // 前导超时
-    }
-    // 按 sid 前导精确路由到所属的 -R 会话；对不上就丢弃（与旧行为一致）
-    let sid = u64::from_be_bytes(sid_buf);
-    let Some(route) = routes.iter().find(|r| r.sid == sid) else {
-        return Ok(());
-    };
     let agent_pub = &route.agent_pub;
     let target_host = &route.target_host;
     let target_port = route.target_port;
@@ -1770,8 +1959,12 @@ async fn pump_forward_conn(
                 Some(Frame { kind: FrameKind::Data, payload }) => { if wr.write_all(&payload).await.is_err() { break; } }
                 Some(Frame { kind: FrameKind::Close, payload }) => {
                     if let Ok(info) = serde_json::from_slice::<CloseInfo>(&payload) {
+                        // 对端可控的 reason 剥控制字符，防换行/ESC 注入终端
                         if let Some(reason) = info.reason.filter(|r| !r.is_empty()) {
-                            eprintln!("[{label}] forward connection closed: {reason}");
+                            eprintln!(
+                                "[{label}] forward connection closed: {}",
+                                exvia_proto::strip_control(&reason)
+                            );
                         }
                     }
                     break;
@@ -1795,6 +1988,15 @@ use anyhow::Context as _;
 
 pub(crate) fn send_json<T: serde::Serialize>(tx: &mpsc::UnboundedSender<String>, msg: &T) {
     let _ = tx.send(serde_json::to_string(msg).expect("failed to serialize control message"));
+}
+
+/// CtrlMsg::Unknown 是 proto 的 serde(other) 兜底变体：新版本对端先上线时会出现。
+/// 会话不该因此解析失败——warn 一次去重防刷屏后忽略，继续帧循环。
+fn warn_unknown_ctrl(warned: &mut bool) {
+    if !*warned {
+        *warned = true;
+        eprintln!("warning: peer sent an unrecognized control message (peer is newer?); ignoring");
+    }
 }
 
 /// 批量 exec 的输出行前缀：按行缓冲，凑齐换行才带 `[label] ` 写出；
@@ -1992,7 +2194,7 @@ fn split_remote_glob(remote: &str) -> anyhow::Result<(&str, &str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::cli_url;
+    use super::*;
 
     // ---- 批量 exec 的输出行前缀 ----
     #[test]
@@ -2173,5 +2375,106 @@ mod tests {
         assert!(cli_url("", "/_exvia").is_err());
         assert!(cli_url("h:8443", "bad").is_err());
         assert!(cli_url("h:8443", "/../x").is_err());
+    }
+
+    // ---- 混用 -L/-R 的入向流分流 ----
+    // 竞争根因：普通会话流与 -R 回程流共用一条队列，-R 分发器常驻 pop 会抢走
+    // -L 的会话流。分流语义：在册 sid 的回程流进 -R 独立队列，无前导的普通会话
+    // 流进普通队列且字节完好（relay 对普通流不写前导，数据要等 CLI 先发 msg1）。
+    fn test_inner() -> Inner {
+        let (outgoing_tx, _rx) = mpsc::unbounded_channel::<String>();
+        Inner {
+            identity: exvia_proto::Identity::generate(),
+            user: "tester".into(),
+            outgoing_tx,
+            streams: Arc::new(StreamQueue::new()),
+            stray_streams: tokio::sync::Mutex::new(HashMap::new()),
+            router: tokio::sync::Mutex::new(Router {
+                waiters: HashMap::new(),
+                inbox: VecDeque::new(),
+            }),
+            inbox_notify: Notify::new(),
+            reverse_routes: std::sync::Mutex::new(HashMap::new()),
+            reverse_streams: Arc::new(ReverseStreamQueue::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_forward_routing_keeps_both_directions_working() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let inner = Arc::new(test_inner());
+        const REV_SID: u64 = 0x1122_3344_5566_7788;
+        let route = ReverseRoute {
+            agent_pub: "agent-pub".into(),
+            target_host: "127.0.0.1".into(),
+            target_port: 9,
+        };
+        lock_routes(&inner).insert(REV_SID, route.clone());
+
+        // mux 双工模拟：CLI 侧 yamux Server（与真实部署同款），对端扮演 relay
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let cli_mux = exvia_proto::mux::Mux::new(a, yamux::Mode::Server);
+        let relay_mux = exvia_proto::mux::Mux::new(b, yamux::Mode::Client);
+        {
+            let inner = inner.clone();
+            exvia_proto::mux::spawn_inbound_driver(cli_mux, move |s| {
+                let inner = inner.clone();
+                tokio::spawn(async move {
+                    route_inbound_stream(inner, s).await;
+                });
+            });
+        }
+        exvia_proto::mux::spawn_inbound_driver(relay_mux.clone(), |_| {});
+
+        let five_secs = Duration::from_secs(5);
+        // -R 回程流：带在册 sid 前导（relay 的 open_sid_stream 同款）
+        let mut rev_stream = tokio::time::timeout(five_secs, relay_mux.open_stream())
+            .await
+            .unwrap()
+            .unwrap();
+        rev_stream.write_all(&REV_SID.to_be_bytes()).await.unwrap();
+        let (mut popped, popped_route) =
+            tokio::time::timeout(five_secs, inner.reverse_streams.pop())
+                .await
+                .unwrap();
+        assert_eq!(popped_route.target_port, 9);
+        assert_eq!(popped_route.agent_pub, "agent-pub");
+        // 前导已被分流消费：出队流上直接写业务字节，relay 侧原样读到
+        popped.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        rev_stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+
+        // -L 会话流：无前导，进普通队列；分流不得吃掉后续业务字节
+        let mut sess_stream = tokio::time::timeout(five_secs, relay_mux.open_stream())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut normal = tokio::time::timeout(five_secs, inner.streams.pop())
+            .await
+            .unwrap();
+        sess_stream.write_all(b"hello").await.unwrap();
+        let mut buf2 = [0u8; 5];
+        normal.read_exact(&mut buf2).await.unwrap();
+        assert_eq!(&buf2, b"hello");
+
+        // 未在册 sid 的回程流：分流直接丢弃，两条队列都不收
+        let mut stray = tokio::time::timeout(five_secs, relay_mux.open_stream())
+            .await
+            .unwrap()
+            .unwrap();
+        stray
+            .write_all(&0xDEAD_BEEF_0000_0001u64.to_be_bytes())
+            .await
+            .unwrap();
+        drop(stray);
+        // 分流窗口 100ms + 余量，等分流走完再验证
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let missed = tokio::time::timeout(Duration::from_millis(200), inner.streams.pop()).await;
+        assert!(
+            missed.is_err(),
+            "unregistered sid stream must not reach the session queue"
+        );
     }
 }

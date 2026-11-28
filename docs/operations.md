@@ -104,7 +104,7 @@ sudo systemctl enable --now exvia-agent
 
 unit 加固刻意保守：只保留 `NoNewPrivileges=true`，不加 `PrivateTmp` / `ProtectHome` / `ProtectSystem`——文件传输要写真实路径（含 `/home` 下的任意目标目录），文件系统视图隔离会让 `put`/`get` 写不进部署目标，全路径运维能力优先。
 
-运行期行为：断线指数退避重连（1s→60s，带抖动）；每 30s 心跳，中继 90s 判死；证书指纹不符会直接拒绝连接（防中间人）。
+运行期行为：断线指数退避重连（1s→60s，带抖动）；心跳以约 20–55s 的随机间隔发送，中继 90s 判死；证书指纹不符会直接拒绝连接（防中间人）。
 
 重装 / 换身份：直接对已注册的机器重新 enroll 会被拒绝，这是为了防止身份被冒领顶替。正确顺序：
 
@@ -125,6 +125,8 @@ exvia trust rm  <machine> <旧公钥>          # 撤销；拒绝删除最后一�
 ```
 
    Trust 会话由 CLI 发起、agent 本地执行：写 `trusted-cli.json`（0600，tmp + fsync + rename 原子落盘，重启后仍生效），不重启 agent、不经中继授权。上限 64 把。撤销某人后他再开会话会被 agent 验签拒绝（`signer not in trusted cli allowlist`）。
+
+   白名单分两级：enroll 的 `--trusted-cli-key` 与 `trust add --admin` 加入的都是**管理钥**（可增删白名单），不带 `--admin` 的 `trust add` 加入的是**操作钥**（只能跑会话）；`add`/`rm` 都要求发起会话的钥匙是管理钥，且不允许删掉最后一把管理钥（旧版纯字符串格式的白名单文件升级后全部视为管理钥，行为不变）。
 
 2. **重新 enroll**——适用于钥匙全丢、或要顺带换 agent 身份：`machine del <machine_id>` → 删 `identity.json` → `enroll`（别忘带全部 `--trusted-cli-key`）。
 
@@ -169,7 +171,7 @@ exvia alias rm web-1
 
 > 私钥千万别外发：`cli-identity.json` 与 agent 的 `identity.json` 里 `ed_seed_b64` / `x25519_b64` 存的都是私钥，名字里没有 `priv` 是历史命名。给 agent 配白名单只能用 `exvia pubkey` 输出的 ed25519 公钥；把身份文件里的 `x25519_b64` 当公钥贴进 `--trusted-cli-key` 不会生效，还会泄露私钥。`cli-identity.json` 是 CLI 身份的单一真相源，`client.json` 里的同名字段只是历史冗余副本；升级或只拷贝 `client.json` 时会自动迁移对齐，不用手工改。
 
-默认配置明文落盘（靠 0600 权限保护）。若担心磁盘被窃取，登录时加 `--encrypt`：会话令牌与 CLI 私钥会用口令加密（argon2id 派生密钥 + AES-256-GCM）封进 `client.json` 的 `sealed` 字段。代价是之后每条命令都要输一次配置口令；口令没有找回机制，忘了只能重新 `exvia login`（不加 `--encrypt` 即回到明文配置）。`server`/`fingerprint` 保持明文，便于诊断。
+默认配置明文落盘（靠 0600 权限保护）。若担心磁盘被窃取，登录时加 `--encrypt`：会话令牌会用口令加密（argon2id 派生密钥 + AES-256-GCM）封进 `client.json` 的 `sealed` 字段；CLI 身份私钥始终明文存在 `cli-identity.json`，不进 sealed，靠 0600 文件权限保护。代价是之后每条命令都要输一次配置口令；口令没有找回机制，忘了只能重新 `exvia login`（不加 `--encrypt` 即回到明文配置）。`server`/`fingerprint` 保持明文，便于诊断。
 
 CLI 与目标 agent 之间同样固定公钥（TOFU）：首次会话记住对端公钥，之后不符即拒绝。用 `exvia known list` 查看台账、`exvia known rm <别名或id>` 重置对某台机器的信任（仅在确认目标机重装过身份时才这么做）。
 
@@ -178,7 +180,7 @@ CLI 与目标 agent 之间同样固定公钥（TOFU）：首次会话记住对�
 常用命令：
 
 ```sh
-exvia ls [--tag prod]                 # 在线列表（普通用户只看被授权的机器）
+exvia ls [--tag prod]                 # 全部机器列表（含离线；普通用户只看被授权的机器）
 exvia ping <machine_id>               # 连通性与 RTT
 exvia shell <machine_id>              # 交互终端（真 PTY）
 exvia exec <machine_id> -- <命令...>  # 执行命令，退出码透传
@@ -217,7 +219,7 @@ exvia known rm <别名或id>             # 删除一条记录（重置对那台�
 exvia completion bash|zsh|fish        # 输出 shell 补全脚本（静态，子命令一级）
 ```
 
-`exec` 直接执行 argv，不经远端 shell：`exvia exec box -- 'a && b'` 会把整串当成一个程序名报 `cannot start`。要管道、`&&`、通配展开、重定向，显式走 `exvia exec box -- sh -c 'a && b'`；交互登录 shell 用 `exvia shell`。
+`exec` 直接执行 argv，不经远端 shell：`exvia exec box -- 'a && b'` 会把整串当成一个程序名报 `cannot start`。要管道、`&&`、通配展开、重定向，显式走 `exvia exec box -- sh -c 'a && b'`；交互登录 shell 用 `exvia shell`。本地 stdin 会转发给远端命令（tty 与管道一致，EOF 传播为输入半关闭，与 ssh 相同；批量多目标时不转发）。
 
 `put` 的 `-r` 是兼容旧脚本的空操作（目录源本来就会自动递归，多源可混文件与目录）；`get` 传目录则必须显式 `-r`。
 

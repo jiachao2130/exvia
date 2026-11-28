@@ -10,6 +10,7 @@
 
 //! CLI 本地配置与已知主机指纹（0600）
 
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -476,26 +477,66 @@ pub fn key_fingerprint(pubkey_b64: &str) -> String {
     }
 }
 
+// 首见不再静默记账：被攻陷的中继可以借"介绍"冒充任何没连过的机器。脚本环境
+// （无终端）走带外锚定或显式环境变量，交互终端当场确认，默认拒绝。拒绝不写盘。
 pub fn check_known_agent(machine_id: &str, peer_pub_b64: &str) -> Result<bool> {
     let path = known_agents_path();
     let mut map = known_agents_at(&path)?;
     match map.get(machine_id) {
         Some(entry) => Ok(entry.pubkey_b64 == peer_pub_b64),
         None => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            map.insert(
-                machine_id.to_string(),
-                KnownAgentEntry {
-                    pubkey_b64: peer_pub_b64.to_string(),
-                    first_seen: Some(now),
-                },
-            );
-            write_known_agents_at(&path, &map)?;
-            Ok(true)
+            let fp = key_fingerprint(peer_pub_b64);
+            // EXVIA_ACCEPT_FIRST_SEEN=1 保持旧静默放行（脚本/e2e）；空串视为未设
+            let accepted = std::env::var("EXVIA_ACCEPT_FIRST_SEEN").as_deref() == Ok("1")
+                || (std::io::stdin().is_terminal() && confirm_first_seen(machine_id, &fp));
+            if accepted {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                map.insert(
+                    machine_id.to_string(),
+                    KnownAgentEntry {
+                        pubkey_b64: peer_pub_b64.to_string(),
+                        first_seen: Some(now),
+                    },
+                );
+                write_known_agents_at(&path, &map)?;
+                Ok(true)
+            } else {
+                // 报错带可复制的 known add 命令：公钥即中继介绍的那把，锚定后首连核对它
+                anyhow::bail!(
+                    "machine {machine_id} was not connected: its agent key (fingerprint {fp}) \
+                     is not anchored and first contact is refused\n  \
+                     anchor it out-of-band: exvia known add {machine_id} {peer_pub_b64}\n  \
+                     or set EXVIA_ACCEPT_FIRST_SEEN=1 to accept unanchored agents (for scripts)"
+                );
+            }
         }
+    }
+}
+
+// 确认问答走 /dev/tty 而不是 stdin：exec 场景 stdin 可能是管道（命令的输入），
+// 不能吃掉；tty 打不开按拒绝处理
+fn confirm_first_seen(machine_id: &str, fingerprint: &str) -> bool {
+    use std::io::{BufRead, Write as _};
+    let mut tty = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+    {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let _ = write!(
+        tty,
+        "first contact with machine {machine_id}\nagent key fingerprint: {fingerprint}\ntrust this machine? [y/N] "
+    );
+    let _ = tty.flush();
+    let mut line = String::new();
+    match std::io::BufReader::new(tty).read_line(&mut line) {
+        Ok(_) => line.trim().eq_ignore_ascii_case("y"),
+        Err(_) => false,
     }
 }
 

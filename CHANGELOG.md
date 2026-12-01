@@ -40,6 +40,11 @@
 - relay：busy_timeout 前置并校验、心跳落库 30s 节流、每帧 DB 写挪到阻塞线程池。
 - cli：`forward` 的 -R 走独立队列，混用 -L/-R 不再互相抢流；建连 10s 超时。
 - 指标新增登录失败 / 会话被拒 / 会话总数计数器；`/healthz` 探测数据库，坏库回 503。
+- 依赖安全（修复时抬高工具链地板 1.85 → 1.89，1.82 兼容由 msrv-1.82 分支继续承担）：
+  curve25519-dalek 5.1.0（RUSTSEC-2026-0620，AVX-512 标量乘法）、rusqlite 0.43 /
+  libsqlite3-sys 0.40（RUSTSEC-2026-0459，SQLite CVE-2026-119375）、snow 0.10.3、
+  x25519-dalek 3.0.0、ed25519-dalek 3.0.0。time 保持 0.3.55（RUSTSEC-2026-0009
+  的命中面是 RFC 2822 解析，本仓库无解析调用，升级仅为顺路）。
 - 工程：CI 跑 e2e 与 cargo audit、action 固定到 commit SHA、发布产物带 SHA256SUMS；
   release 构建开 LTO 与溢出检查；依赖 time 0.3.55（RUSTSEC-2026-0009），
   rustls-pemfile 迁出（axum-server 的传递依赖除外）。

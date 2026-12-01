@@ -107,10 +107,10 @@ fn print_unit(identity: &PathBuf) {
 // 本就是 Linux 部署产物，Windows 不在此列。
 fn current_user() -> String {
     for var in ["USER", "LOGNAME"] {
-        if let Ok(u) = std::env::var(var) {
-            if !u.is_empty() {
-                return u;
-            }
+        if let Ok(u) = std::env::var(var)
+            && !u.is_empty()
+        {
+            return u;
         }
     }
     let uid = unsafe { libc::getuid() };

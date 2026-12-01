@@ -189,11 +189,11 @@ pub async fn connect_and_login(
             };
             {
                 let mut r = ri.router.lock().await;
-                if let Some(sid) = msg_sid(&msg) {
-                    if let Some(tx) = r.waiters.remove(&sid) {
-                        let _ = tx.send(msg);
-                        continue;
-                    }
+                if let Some(sid) = msg_sid(&msg)
+                    && let Some(tx) = r.waiters.remove(&sid)
+                {
+                    let _ = tx.send(msg);
+                    continue;
                 }
                 r.inbox.push_back(msg);
             }
@@ -964,7 +964,7 @@ impl Connection {
             write_frame(&mut noise, &Frame::data(buf[..n].to_vec())).await?;
             sent += n as u64;
             chunk_index += 1;
-            if chunk_index % 16 == 0 {
+            if chunk_index.is_multiple_of(16) {
                 while let Some(frame) = read_frame(&mut noise).await? {
                     match frame.kind {
                         FrameKind::Ctrl => {
@@ -1021,10 +1021,10 @@ impl Connection {
             .unwrap_or(false);
         let dest = resolve_get_dest(local, remote, local_is_dir)?;
         // 目的地父目录不存在时提前说清楚；等分片创建失败才报错，路径里还嵌着分片名
-        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if tokio::fs::metadata(parent).await.is_err() {
-                anyhow::bail!("local directory {} does not exist", parent.display());
-            }
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty())
+            && tokio::fs::metadata(parent).await.is_err()
+        {
+            anyhow::bail!("local directory {} does not exist", parent.display());
         }
         let part = exvia_proto::resume::part_path(&dest, None);
 
@@ -1102,35 +1102,35 @@ impl Connection {
                 }
             }
             // 前缀哈希对不上 = 本地分片不是这份文件的前缀，不能拼。
-            if let Some(remote_prefix) = remote_prefix {
-                if hex::encode(hasher.clone().finalize()) != remote_prefix {
-                    let keep = start.saturating_sub(exvia_proto::FILE_CHUNK as u64);
-                    let salvaged = if keep > 0 && retries < 2 {
-                        retries += 1;
-                        match exvia_proto::resume::hash_prefix(&part, keep).await {
-                            Ok((n, h)) if n == keep => {
-                                let f = tokio::fs::OpenOptions::new()
-                                    .write(true)
-                                    .open(&part)
-                                    .await?;
-                                f.set_len(keep).await?;
-                                drop(f);
-                                start = keep;
-                                hasher = h;
-                                true
-                            }
-                            _ => false,
+            if let Some(remote_prefix) = remote_prefix
+                && hex::encode(hasher.clone().finalize()) != remote_prefix
+            {
+                let keep = start.saturating_sub(exvia_proto::FILE_CHUNK as u64);
+                let salvaged = if keep > 0 && retries < 2 {
+                    retries += 1;
+                    match exvia_proto::resume::hash_prefix(&part, keep).await {
+                        Ok((n, h)) if n == keep => {
+                            let f = tokio::fs::OpenOptions::new()
+                                .write(true)
+                                .open(&part)
+                                .await?;
+                            f.set_len(keep).await?;
+                            drop(f);
+                            start = keep;
+                            hasher = h;
+                            true
                         }
-                    } else {
-                        false
-                    };
-                    if !salvaged {
-                        let _ = tokio::fs::remove_file(&part).await;
-                        start = 0;
-                        hasher = Sha256::new();
+                        _ => false,
                     }
-                    continue;
+                } else {
+                    false
+                };
+                if !salvaged {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    start = 0;
+                    hasher = Sha256::new();
                 }
+                continue;
             }
             if start > 0 {
                 eprintln!("\rresuming download at {start} bytes");
@@ -1173,13 +1173,13 @@ impl Connection {
                     CtrlMsg::Eof { sha256 } => {
                         // agent 侧整文件哈希不一致就中止，不落盘
                         let got = hex::encode(hasher.finalize());
-                        if let Some(expect) = sha256 {
-                            if got != expect {
-                                corrupt = true;
-                                break Err(anyhow::anyhow!(
-                                    "SHA-256 mismatch: expected {expect}, got {got}"
-                                ));
-                            }
+                        if let Some(expect) = sha256
+                            && got != expect
+                        {
+                            corrupt = true;
+                            break Err(anyhow::anyhow!(
+                                "SHA-256 mismatch: expected {expect}, got {got}"
+                            ));
                         }
                         break Ok(());
                     }
@@ -1192,7 +1192,7 @@ impl Connection {
                     received += frame.payload.len() as u64;
                     chunk_index += 1;
                     // 每 16 块回一次 ACK，agent 据此推进，兼作进度
-                    if chunk_index % 16 == 0 {
+                    if chunk_index.is_multiple_of(16) {
                         write_frame(&mut noise, &Frame::ctrl(&CtrlMsg::Ack { chunk_index })?)
                             .await?;
                     }
@@ -1232,11 +1232,11 @@ impl Connection {
             Ok(()) => {
                 file.sync_all().await?;
                 drop(file);
-                if let Some(sz) = expect_size {
-                    if received != sz {
-                        let _ = tokio::fs::remove_file(&part).await;
-                        anyhow::bail!("size mismatch: expected {sz}, got {received}");
-                    }
+                if let Some(sz) = expect_size
+                    && received != sz
+                {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    anyhow::bail!("size mismatch: expected {sz}, got {received}");
                 }
                 let _ = write_frame(
                     &mut noise,

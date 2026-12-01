@@ -687,13 +687,14 @@ pub async fn run(identity_path: &Path) -> anyhow::Result<()> {
         reverse_streams: std::sync::Mutex::new(HashMap::new()),
     });
     // 首次从身份文件迁移到独立白名单文件，之后运行期只读写后者。
-    if !allowlist_path.exists() && !trusted.is_empty() {
-        if let Err(e) = core.persist_allowlist(&trusted) {
-            tracing::warn!(
-                "cannot write allowlist file {}: {e}",
-                allowlist_path.display()
-            );
-        }
+    if !allowlist_path.exists()
+        && !trusted.is_empty()
+        && let Err(e) = core.persist_allowlist(&trusted)
+    {
+        tracing::warn!(
+            "cannot write allowlist file {}: {e}",
+            allowlist_path.display()
+        );
     }
     tracing::info!(
         "starting: machine_id={} server={}",
@@ -1344,7 +1345,7 @@ where
                     hasher.update(&frame.payload);
                     received += frame.payload.len() as u64;
                     chunk_index += 1;
-                    if chunk_index % 16 == 0 {
+                    if chunk_index.is_multiple_of(16) {
                         write_frame(io, &Frame::ctrl(&CtrlMsg::Ack { chunk_index })?).await?;
                     }
                 }
@@ -1396,10 +1397,10 @@ where
                         ));
                     }
                 }
-                if verify.is_ok() {
-                    if let Err(e) = std::fs::rename(&temp, &path) {
-                        verify = Err(anyhow::anyhow!("write file failed: {path}: {e}"));
-                    }
+                if verify.is_ok()
+                    && let Err(e) = std::fs::rename(&temp, &path)
+                {
+                    verify = Err(anyhow::anyhow!("write file failed: {path}: {e}"));
                 }
                 if verify.is_ok() {
                     if let Some(mode) = params.mode {
@@ -1524,7 +1525,7 @@ where
             hasher.update(&buf[..n]);
             write_frame(io, &Frame::data(buf[..n].to_vec())).await?;
             chunk_index += 1;
-            if chunk_index % 16 == 0 {
+            if chunk_index.is_multiple_of(16) {
                 // 等待对端 ACK，天然限速并给 CLI 进度
                 let Some(frame) = read_frame(io).await? else {
                     break;
@@ -1541,15 +1542,15 @@ where
         )
         .await?;
         // 等接收端校验结果
-        if let Some(frame) = read_frame(io).await? {
-            if frame.kind == FrameKind::Close {
-                let info = frame.close_info()?;
-                if info.code != Some(0) {
-                    anyhow::bail!(
-                        "receiver verification failed: {}",
-                        info.reason.unwrap_or_default()
-                    );
-                }
+        if let Some(frame) = read_frame(io).await?
+            && frame.kind == FrameKind::Close
+        {
+            let info = frame.close_info()?;
+            if info.code != Some(0) {
+                anyhow::bail!(
+                    "receiver verification failed: {}",
+                    info.reason.unwrap_or_default()
+                );
             }
         }
         tracing::info!(
@@ -1695,12 +1696,12 @@ where
         Ok((files, bytes, skipped)) => {
             tracing::info!("tree sent: {root} ({files} files, {bytes}B, {skipped} skipped)");
             // 等接收端确认，失败要如实报给操作者
-            if let Some(frame) = read_frame(io).await? {
-                if frame.kind == FrameKind::Close {
-                    let info = frame.close_info()?;
-                    if info.code != Some(0) {
-                        anyhow::bail!("receiver failed: {}", info.reason.unwrap_or_default());
-                    }
+            if let Some(frame) = read_frame(io).await?
+                && frame.kind == FrameKind::Close
+            {
+                let info = frame.close_info()?;
+                if info.code != Some(0) {
+                    anyhow::bail!("receiver failed: {}", info.reason.unwrap_or_default());
                 }
             }
             Ok(())

@@ -143,11 +143,11 @@ pub fn load_or_create_identity() -> Result<(String, String)> {
         let stored: StoredIdentity = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
         return Ok((stored.ed_seed_b64, stored.x25519_b64));
     }
-    if let Ok(raw) = std::fs::read_to_string(config_path()) {
-        if let Some((ed, x)) = identity_from_legacy_raw(&raw) {
-            write_identity(&ed, &x)?;
-            return Ok((ed, x));
-        }
+    if let Ok(raw) = std::fs::read_to_string(config_path())
+        && let Some((ed, x)) = identity_from_legacy_raw(&raw)
+    {
+        write_identity(&ed, &x)?;
+        return Ok((ed, x));
     }
     let parts = exvia_proto::Identity::generate().export_parts();
     write_identity(&parts.0, &parts.1)?;

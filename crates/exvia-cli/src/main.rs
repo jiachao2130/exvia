@@ -534,10 +534,10 @@ async fn run(cmd: Cmd) -> anyhow::Result<()> {
                 "MACHINE_ID", "HOSTNAME", "OS", "ARCH", "VERSION", "ONLINE", "TAGS", "ALIAS"
             );
             for m in machines {
-                if let Some(t) = &tag {
-                    if !m.tags.split(',').any(|x| x.trim() == t) {
-                        continue;
-                    }
+                if let Some(t) = &tag
+                    && !m.tags.split(',').any(|x| x.trim() == t)
+                {
+                    continue;
                 }
                 println!(
                     "{:<34} {:<16} {:<10} {:<8} {:<8} {:<6} {:<12} {:<14} {}",

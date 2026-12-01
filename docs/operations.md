@@ -77,7 +77,7 @@ exvia-relay token rotate-admin --data-dir /var/lib/exvia-relay   # 立即作废�
 流程如下：中继签发一次性令牌 → agent 注册 → 装成系统服务。
 
 ```sh
-# 1. 在中继上（或用中继的数据目录副本）签发令牌，用后即废
+# 1. 在中继上（或用中继的数据目录副本）签发令牌，用后即废（默认 30 分钟过期，--ttl-minutes 0 为永不过期，不推荐）
 exvia-relay token create --data-dir /var/lib/exvia-relay --label "web-1"
 
 # 2. 先拿到每台操作者机器的 CLI 公钥（在各自机器上执行 exvia pubkey）
@@ -132,7 +132,7 @@ exvia trust rm  <machine> <旧公钥>          # 撤销；拒绝删除最后一�
 
 只改 `client.json` 或只在 relay 上授权是不生效的：信任锚在被管机本地，这是设计选择。
 
-> **信任是传递的，这一点必须心里有数。** 任何一把已在白名单里的钥匙都能 `trust add` 新钥匙——没有"审批人"这一层。好处是扩容不需要重启 agent、不需要碰中继；代价是**一把钥匙泄露 = 攻击者可以给自己登记一把长期有效的钥匙**，而且在你发现之前他不会走。`trust rm` 撤销后对方的下一次会话即被验签拒绝，但没有任何机制能阻止他在撤销前先加一把自己的。
+> **信任传递收敛到管理钥这一层，这一点必须心里有数。** 只有管理钥（enroll 的 `--trusted-cli-key` 与 `trust add --admin` 加入的）能 `trust add`/`trust rm`；操作钥只能跑会话和看列表。扩容仍然不需要重启 agent、不需要碰中继；但**一把管理钥泄露 = 攻击者可以给自己登记一把长期有效的钥匙**，而且在你发现之前他不会走。`trust rm` 撤销后对方的下一次会话即被验签拒绝，但没有任何机制能阻止他在撤销前先加一把自己的。
 >
 > 因此：CLI 私钥（`cli-identity.json`）按"能登所有机器的通行证"来保管。一旦怀疑泄露，处置顺序是
 >
@@ -173,7 +173,7 @@ exvia alias rm web-1
 
 默认配置明文落盘（靠 0600 权限保护）。若担心磁盘被窃取，登录时加 `--encrypt`：会话令牌会用口令加密（argon2id 派生密钥 + AES-256-GCM）封进 `client.json` 的 `sealed` 字段；CLI 身份私钥始终明文存在 `cli-identity.json`，不进 sealed，靠 0600 文件权限保护。代价是之后每条命令都要输一次配置口令；口令没有找回机制，忘了只能重新 `exvia login`（不加 `--encrypt` 即回到明文配置）。`server`/`fingerprint` 保持明文，便于诊断。
 
-CLI 与目标 agent 之间同样固定公钥（TOFU）：首次会话记住对端公钥，之后不符即拒绝。用 `exvia known list` 查看台账、`exvia known rm <别名或id>` 重置对某台机器的信任（仅在确认目标机重装过身份时才这么做）。
+CLI 与目标 agent 之间同样固定公钥（TOFU），但首连不再静默信任：没有预置锚时，交互终端当场显示对端指纹请确认，非交互环境（脚本）直接拒绝——报错里附可直接复制的 `exvia known add` 锚定命令；批量自动化可设 `EXVIA_ACCEPT_FIRST_SEEN=1` 恢复旧的静默放行。确认或锚定后公钥才落盘，之后不符即拒绝。用 `exvia known list` 查看台账、`exvia known rm <别名或id>` 重置对某台机器的信任（仅在确认目标机重装过身份时才这么做）。
 
 预置锚（推荐）：TOFU 的首连窗口本要靠"信任中继的介绍"记账，这一步可以带外关闭——agent `enroll` 成功的输出里带一条现成的 `exvia known add <machine_id> <x25519_pub>`，在首连前的 CLI 上原样执行它，即把对端公钥预置进 `known_agents.json`（0600，纯本地）。之后首连核对的是预置值，不符即拒；预置值与既有 TOFU 记录相同时幂等（提示 `already anchored`），不同则拒绝并提示先 `known rm`，绝不静默覆盖。
 
@@ -270,14 +270,14 @@ exvia put m1,m2 <本地...> <远端>                    # 同一组源并发分�
 1. 新机器上 `exvia pubkey` 生成 CLI 身份，记下输出的 ed25519 公钥。
 2. **被管机侧**信任这把公钥：由已在某台被管机白名单内的既有 CLI 执行 `exvia trust add <machine> "<新公钥>"`（立即生效，不重启 agent）。
 3. **中继侧**建账号并授权：`exvia-relay user add --username <U> --password ... --role user`（已有账号跳过），`exvia-relay auth grant --username <U> --machine-id <ID>`（admin 账号可跳过授权这步）。
-4. 新机器 `exvia login ...` 登录即可使用。
+4. 新机器 `exvia login ...` 登录即可使用。脚本（非交互）首次连某台机器前记得先 `exvia known add` 锚定或设 `EXVIA_ACCEPT_FIRST_SEEN=1`，否则首连会被拒。
 
 缺一步的典型症状，便于对号入座：只做了 1 和 2 缺 3——`exvia ls` 只有表头（普通用户只列被授权的机器，授权为空时不打印任何提示行）；只做了 1 和 3 缺 2——ls 能看到机器，但会话被拒 `signer not in trusted cli allowlist`。授权（grant/revoke）即时生效，客户端无需重新登录。
 
 ## 日常管理
 
 ```sh
-exvia-relay token create|list|revoke <ID>    # 注册令牌：签发 / 查看 / 作废
+exvia-relay token create|list|revoke <ID>    # 注册令牌：签发 / 查看 / 作废（默认 30 分钟过期）
 exvia-relay token rotate-admin               # 轮换管理员令牌（旧的立即作废）
 exvia-relay user add|list|del                # 用户管理（argon2id 存储密码）
 exvia-relay user passwd --username U --password 新密码   # 改密（旧会话全部吊销，授权关系保留）
@@ -374,6 +374,7 @@ agent 反复重连失败，看 agent 日志里的拒绝原因：
 会话打不开，CLI 的拒绝信息含义不同：
 
 - `machine offline`——agent 掉线；
+- `machine X was not connected: its agent key ... first contact is refused`——首连且未锚定：交互终端确认指纹、按报错里的 `known add` 命令锚定，或脚本设 `EXVIA_ACCEPT_FIRST_SEEN=1`；
 - `permission denied: user X is not authorized for machine Y`——找管理员 `auth grant`；
 - `timed out waiting for session ready` / `agent rejected the session`——agent 在线但会话没建起来，看 agent 日志（多为版本不一致）；
 - `session not ready: ticket verification failed: ...`——agent 独立验签拒绝了邀请，按上面的白名单/时钟条目排查；这是预期的安全行为，不要通过关闭验签来"修好"。

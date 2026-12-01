@@ -31,7 +31,7 @@ exvia 由三个组件组成：
 - 批量执行：`exvia exec m1,m2,m3 -- cmd` 逗号分隔多机并发，输出带机器前缀，逐机回报退出码；`put m1,m2 ...` 同一组源并发分发到每台（逐机汇总，任一失败整体非零）。
 - 用户与授权：admin 令牌 + 用户名/密码（argon2id）；用户↔机器授权表，会话级鉴权。
 - 会话治理：`exvia sessions` 列出在线会话（admin 看全量，普通用户只看自己的），`exvia close <sid>` 终止；CLI 掉线时桥接自动取消。
-- 白名单运行期扩容：`exvia trust list|add|rm <machine> [公钥]` 经 Trust 会话让 agent 改写本地白名单（0600、tmp+fsync+rename 原子落盘），从白名单内 CLI 发起，无需重新 enroll；拒绝删除最后一把钥匙（否则没人能再进去），上限 64。
+- 白名单运行期扩容：`exvia trust list|add|rm <machine> [公钥]` 经 Trust 会话让 agent 改写本地白名单（0600、tmp+fsync+rename 原子落盘），从白名单内的管理钥发起（`--admin` 为管理钥，默认操作钥只能跑会话），无需重新 enroll；拒绝删除最后一把管理钥，上限 64。
 - 可观测性：独立指标端点，默认关闭；`--metrics-listen` 开启后提供 Prometheus 文本格式 `/metrics` 与 `/healthz`；只允许绑定回环地址（非回环直接启动失败，远程查看走 ssh 隧道），`--metrics-token` 为可选加固（常数时间比较）。
 - 审计：中继记录会话（用户/机器/类型/字节数/时长），`exvia-relay audit` 查询；`exvia-relay export --format csv|jsonl [--since --until --user --machine --limit --out]` 导出（时间接受 epoch 秒或 `YYYY-MM-DD`）；保留期默认 90 天可配，每日自动清理 + WAL checkpoint。
 - 机器引用：`exvia ls` 会把 machine_id→主机名落盘为本地缓存，之后命令可直接用主机名或 machine_id 前缀（歧义一律报错，不猜）。
@@ -98,7 +98,7 @@ exvia login --server ... --user bob --password ... --fingerprint ...
 exvia sessions                     # SID / MACHINE_ID / USER / KIND / AGE（普通用户只看自己）
 exvia close <sid>                  # 立刻终止该会话，桥接随即取消
 exvia trust list box1              # 查看 agent 当前信任的 CLI 公钥
-exvia trust add box1 "$(exvia pubkey)"   # 新机器加入，无需重新 enroll
+exvia trust add box1 "$(exvia pubkey)"   # 新机器加入（操作钥；--admin 为管理钥），无需重新 enroll
 exvia trust rm  box1 <旧公钥>       # 撤销（最后一把会被拒绝删除）
 ```
 
@@ -131,7 +131,7 @@ qemu 冒烟。日常门禁（fmt/clippy/单测，stable + 最低工具链双腿�
 
 - 本工具用于管理员对自有或已获明确授权的机器运维；部署前提是对目标机与中继具有管理权限。
 - 隐蔽性指流量层面（加密、标准协议外形、可在部署期配置的证书 CN/SAN 与 WS 路径）；出口处"存在一条到中继的加密长连接"无法隐藏。默认路径 `/_exvia` 与默认证书名 `localhost` 只用于开发环境，生产必须三端一致地改掉，否则 TLS 扫描与路径探测仍能识别出服务类型。
-- agent 的 `--trusted-cli-key` 白名单是会话授权的最终依据；它随 enroll 固化在身份文件里，中继无法改写。新增操作者可用白名单内的既有 CLI 执行 `exvia trust add` 在线扩容（受信方才能改受信方，中继无参与权），其余情况需重新 enroll。
+- agent 的 `--trusted-cli-key` 白名单是会话授权的最终依据；它随 enroll 固化在身份文件里，中继无法改写。新增操作者可用白名单内的管理钥执行 `exvia trust add` 在线扩容（管理钥才能改白名单，中继无参与权），其余情况需重新 enroll。
 - 主机层隐藏（进程/文件隐藏、对抗 EDR）明确不做。
 
 ## 许可

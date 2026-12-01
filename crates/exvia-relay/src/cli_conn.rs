@@ -151,26 +151,26 @@ pub async fn handle_cli(
                     pass.is_some()
                 );
                 // CLI 也上报版本，不兼容直接拒绝；旧版不上报则放行，由 agent 侧验签兜底。
-                if let Some(v) = version.as_deref() {
-                    if !exvia_proto::version_compatible(v, exvia_proto::PROTOCOL_VERSION) {
-                        // 热路径 DB 写挪阻塞线程池，控制循环不被 sqlite 锁卡住（下同）
-                        let st = state.clone();
-                        let u = user.as_deref().map(trunc64).map(str::to_string);
-                        let _ = tokio::task::spawn_blocking(move || {
-                            st.audit_write(u.as_deref(), None, "denied/version", 0, 0, 0)
-                        })
-                        .await;
-                        // 拒绝原因在登录期限约束下送出后即断开：留着未认证连接只会反复刷审计。
-                        reply_unauth(
-                            &outgoing_tx,
-                            &RelayToCli::LoginErr {
-                                reason: exvia_proto::version_mismatch_hint("cli", v),
-                            },
-                            auth_deadline,
-                        )
-                        .await;
-                        break;
-                    }
+                if let Some(v) = version.as_deref()
+                    && !exvia_proto::version_compatible(v, exvia_proto::PROTOCOL_VERSION)
+                {
+                    // 热路径 DB 写挪阻塞线程池，控制循环不被 sqlite 锁卡住（下同）
+                    let st = state.clone();
+                    let u = user.as_deref().map(trunc64).map(str::to_string);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        st.audit_write(u.as_deref(), None, "denied/version", 0, 0, 0)
+                    })
+                    .await;
+                    // 拒绝原因在登录期限约束下送出后即断开：留着未认证连接只会反复刷审计。
+                    reply_unauth(
+                        &outgoing_tx,
+                        &RelayToCli::LoginErr {
+                            reason: exvia_proto::version_mismatch_hint("cli", v),
+                        },
+                        auth_deadline,
+                    )
+                    .await;
+                    break;
                 }
                 let token_hit = match token.as_deref() {
                     // 会话令牌（用户/密码登录后签发）；留下原令牌供 Logout 精确吊销

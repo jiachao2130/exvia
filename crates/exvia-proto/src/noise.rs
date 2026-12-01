@@ -59,7 +59,7 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     let static_key = local_static.to_bytes();
-    let builder = snow::Builder::new(NOISE_PATTERN.parse()?).local_private_key(&static_key);
+    let builder = snow::Builder::new(NOISE_PATTERN.parse()?).local_private_key(&static_key)?;
     let mut hs = match role {
         Role::Initiator => builder.build_initiator()?,
         Role::Responder => builder.build_responder()?,

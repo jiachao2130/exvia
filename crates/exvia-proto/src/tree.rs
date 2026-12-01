@@ -235,10 +235,10 @@ pub fn resolve_target(root: &Path, rel: &str) -> anyhow::Result<PathBuf> {
     }
     // 目标本身也必须检查：`create_dir_all` 对指向目录的符号链接会静默成功，
     // 后续 chmod/utimes 就作用在链接目标上了。
-    if let Ok(md) = std::fs::symlink_metadata(&target) {
-        if md.file_type().is_symlink() {
-            anyhow::bail!("refusing to replace symlink: {}", target.display());
-        }
+    if let Ok(md) = std::fs::symlink_metadata(&target)
+        && md.file_type().is_symlink()
+    {
+        anyhow::bail!("refusing to replace symlink: {}", target.display());
     }
     Ok(target)
 }

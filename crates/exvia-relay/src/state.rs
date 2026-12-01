@@ -267,24 +267,22 @@ impl RelayState {
         // 旧库迁移：machines.tags 列（仅忽略"列已存在"错误）
         if let Err(e) =
             db.execute_batch("ALTER TABLE machines ADD COLUMN tags TEXT NOT NULL DEFAULT '';")
+            && !e.to_string().contains("duplicate column")
         {
-            if !e.to_string().contains("duplicate column") {
-                return Err(e);
-            }
+            return Err(e);
         }
         // 旧库迁移：admin.created_at。0 表示"未知"，用于提示长期未轮换的管理员令牌。
         if let Err(e) =
             db.execute_batch("ALTER TABLE admin ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;")
+            && !e.to_string().contains("duplicate column")
         {
-            if !e.to_string().contains("duplicate column") {
-                return Err(e);
-            }
+            return Err(e);
         }
         // 旧库迁移：tokens.expires_at。NULL = 永不过期，存量令牌不追溯。
-        if let Err(e) = db.execute_batch("ALTER TABLE tokens ADD COLUMN expires_at INTEGER;") {
-            if !e.to_string().contains("duplicate column") {
-                return Err(e);
-            }
+        if let Err(e) = db.execute_batch("ALTER TABLE tokens ADD COLUMN expires_at INTEGER;")
+            && !e.to_string().contains("duplicate column")
+        {
+            return Err(e);
         }
         Ok(())
     }
@@ -1178,10 +1176,8 @@ impl RelayState {
     pub fn resolve_pending(&self, sid: u64, machine_id: &str, result: Result<(), String>) -> bool {
         let mut pending = self.lock_pending();
         let authorized = matches!(pending.get(&sid), Some((_, owner)) if owner == machine_id);
-        if authorized {
-            if let Some((tx, _)) = pending.remove(&sid) {
-                let _ = tx.send(result);
-            }
+        if authorized && let Some((tx, _)) = pending.remove(&sid) {
+            let _ = tx.send(result);
         }
         authorized
     }

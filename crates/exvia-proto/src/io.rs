@@ -295,10 +295,10 @@ where
             )));
         }
         this.out_buf.extend_from_slice(buf);
-        if this.out_buf.len() >= OUT_FLUSH_THRESHOLD {
-            if let Poll::Ready(Err(e)) = this.poll_drive(cx) {
-                return Poll::Ready(Err(e));
-            }
+        if this.out_buf.len() >= OUT_FLUSH_THRESHOLD
+            && let Poll::Ready(Err(e)) = this.poll_drive(cx)
+        {
+            return Poll::Ready(Err(e));
         }
         Poll::Ready(Ok(buf.len()))
     }

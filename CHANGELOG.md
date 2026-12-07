@@ -25,6 +25,8 @@ patch 版本：无协议变化，混合版本窗口仍按 operations.md 的 mino
   `/tmp/*.pre-upgrade.bak`。
 - 发布：新增 `aarch64-apple-darwin`（macOS arm64）产物——裸二进制 tar.gz +
   按腿命名的 `SHA256SUMS-darwin-aarch64`，与 Linux 产物汇入同一 Release。
+- 依赖安全：serde_json 1.0.157（RUSTSEC-2026-0649 RawValue 校验跳过 /
+  RUSTSEC-2026-0650 深层嵌套输入栈溢出）。
 
 ## 0.2.0 — 安全与韧性集中加固
 

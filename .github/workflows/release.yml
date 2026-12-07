@@ -230,7 +230,11 @@ jobs:
   # 裸二进制 tar.gz + 校验和，上传/发布方式与 Linux 腿保持一致。
   build-macos:
     name: darwin-aarch64
-    runs-on: macos-14
+    # 非阻塞：部分账户/仓库拿不到 macOS runner（annotation:
+    # "The configuration 'macos-14-arm64-us-default' is not supported"），
+    # 不能让它拖住 Linux 三架构的发布；有 runner 时产物照常汇入 Release。
+    continue-on-error: true
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -284,7 +288,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, build-macos]
+    needs: [build]
     runs-on: ubuntu-latest
     permissions:
       contents: write

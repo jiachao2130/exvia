@@ -24,7 +24,9 @@ patch 版本：无协议变化，混合版本窗口仍按 operations.md 的 mino
   并重启，日志写 `/root/exvia-upgrade.log`；旧二进制备份在
   `/tmp/*.pre-upgrade.bak`。
 - 发布：新增 `aarch64-apple-darwin`（macOS arm64）产物——裸二进制 tar.gz +
-  按腿命名的 `SHA256SUMS-darwin-aarch64`，与 Linux 产物汇入同一 Release。
+  按腿命名的 `SHA256SUMS-darwin-aarch64`，与 Linux 产物汇入同一 Release。该腿
+  **非阻塞**：账户没有 macOS runner 时作业跳过，不拖住 Linux 三架构发布；
+  macOS 二进制也可按 README 本地构建。
 - 依赖安全：serde_json 1.0.157（RUSTSEC-2026-0649 RawValue 校验跳过 /
   RUSTSEC-2026-0650 深层嵌套输入栈溢出）。
 

@@ -116,8 +116,9 @@ RPM 源码包：`make srpm`（产物在 `dist/`，含 spec；构建依赖见 spe
 
 推送 `v*` tag 自动触发发布流水线：x86_64 / aarch64 / loongarch64 三个架构的
 静态 musl 构建（无 glibc 依赖，任意同架构 Linux 直接运行）→ RPM 三件套 +
-src.rpm + 裸二进制 tar.gz；macOS arm64（`aarch64-apple-darwin`）在 macos-14
-原生构建，产出裸二进制 tar.gz。全部产物汇入同一个 GitHub Release，每条腿附
+src.rpm + 裸二进制 tar.gz；macOS arm64（`aarch64-apple-darwin`）在 macOS runner
+上原生构建，产出裸二进制 tar.gz（该腿非阻塞：runner 不可用时按本文档本地构建，
+不影响 Linux 产物发布）。全部产物汇入同一个 GitHub Release，每条腿附
 按架构命名的 SHA256SUMS。x86_64 与 aarch64 在原生 runner 上跑全量单测与 e2e
 回归；loongarch64 为交叉构建（补全在宿主机生成）。日常门禁（fmt/clippy/单测，
 stable + 最低工具链双腿）见 `.github/workflows/ci.yml`。

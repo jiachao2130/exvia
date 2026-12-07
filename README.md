@@ -106,7 +106,7 @@ exvia trust rm  box1 <旧公钥>       # 撤销（最后一把会被拒绝删除
 
 ```sh
 cargo build --release          # 当前平台，产出三个二进制（exvia / exvia-agent / exvia-relay）
-scripts/e2e.sh                 # 一键端到端回归（53 项，独立端口/目录，不碰现有配置）
+scripts/e2e.sh                 # 一键端到端回归（56 项，独立端口/目录，不碰现有配置）
 ```
 
 RPM 源码包：`make srpm`（产物在 `dist/`，含 spec；构建依赖见 spec 的 BuildRequires）。

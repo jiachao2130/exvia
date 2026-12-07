@@ -1272,6 +1272,33 @@ cfgdir_k="$HOME_K/Library/Application Support/exvia"
 cli "$HOME_A" trust rm "$MID" "$KEY_K" >/dev/null 2>&1 || rc=1
 record "first contact without an anchor is refused and hints at known add" $rc
 
+# ---------- profiles：状态隔离、身份共享 ----------
+# 同一 HOME 的两个 profile 登录同一 relay：client/alias/known 各自隔离在
+# profiles/<name>/，但 cli-identity.json 只有顶层一份，pubkey 完全一致。
+rc=0
+cli "$HOME_A" --profile prof-a login --server "$SERVER" --fingerprint "$FP" \
+    --token "$NEW_TOKEN" --ws-prefix "$WS_PREFIX" >"$DIR/t51-a-login.log" 2>&1 || rc=1
+cli "$HOME_A" --profile prof-b login --server "$SERVER" --fingerprint "$FP" \
+    --token "$NEW_TOKEN" --ws-prefix "$WS_PREFIX" >"$DIR/t51-b-login.log" 2>&1 || rc=1
+[[ $(cli "$HOME_A" --profile prof-a pubkey) == "$KEY_A" ]] || rc=1
+[[ $(EXVIA_PROFILE=prof-b cli "$HOME_A" pubkey) == "$KEY_A" ]] || rc=1
+cli "$HOME_A" --profile prof-a alias add prof-only "$MID" >"$DIR/t51-alias.out" 2>&1 || rc=1
+grep -q 'prof-only' <(EXVIA_PROFILE=prof-a cli "$HOME_A" alias list) || rc=1
+cli "$HOME_A" --profile prof-b alias list | grep -q 'prof-only' && rc=1
+cli "$HOME_A" alias list | grep -q 'prof-only' && rc=1
+KEY_P=$(python3 -c 'import os,base64; print(base64.b64encode(os.urandom(32)).decode())')
+cli "$HOME_A" --profile prof-a known add "$MID" "$KEY_P" >"$DIR/t51-known.out" 2>&1 || rc=1
+cfgdir_a="$HOME_A/Library/Application Support/exvia"
+[[ -d "$HOME_A/.config/exvia" ]] && cfgdir_a="$HOME_A/.config/exvia"
+[[ -f "$cfgdir_a/profiles/prof-a/client.json" && -f "$cfgdir_a/profiles/prof-b/client.json" ]] || rc=1
+[[ -f "$cfgdir_a/profiles/prof-a/known_agents.json" ]] || rc=1
+[[ ! -e "$cfgdir_a/profiles/prof-b/known_agents.json" ]] || rc=1
+# 身份只在顶层，profile 目录里不能出现第二份
+[[ -f "$cfgdir_a/cli-identity.json" ]] || rc=1
+[[ ! -e "$cfgdir_a/profiles/prof-a/cli-identity.json" && ! -e "$cfgdir_a/profiles/prof-b/cli-identity.json" ]] || rc=1
+[[ $(mode_of "$cfgdir_a/profiles/prof-a") == 700 ]] || rc=1
+record "profiles isolate state but share the CLI identity" $rc
+
 # ---------- results ----------
 echo
 echo "==== results (port ${PORT}) ===="

@@ -3,6 +3,15 @@
 版本号在 `Cargo.toml` 的 `[workspace.package]`，三端共用。兼容窗口见
 `docs/operations.md`：major 相同、minor 相差不超过 1，且不低于 `MIN_COMPAT_MINOR`。
 
+## Unreleased
+
+- CLI：新增 profiles（多中继环境切换）。`exvia --profile <name> ...` 或
+  `EXVIA_PROFILE=<name>` 把 `client.json` / `aliases.json` / `machines.json` /
+  `known_agents.json` 隔离到 `<配置目录>/profiles/<name>/`；默认 profile 仍是顶层
+  目录，行为与旧版完全一致、零迁移。`cli-identity.json` 始终由所有 profile 共享，
+  切换 profile 不换 CLI 公钥；`--encrypt` 只封共享身份，解封后与顶层身份不一致
+  会硬报错，绝不用错钥。
+
 ## 0.2.0 — 安全与韧性集中加固
 
 升级注意（升次版本号的理由，升级后行为有变化）：

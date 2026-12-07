@@ -173,6 +173,15 @@ exvia alias rm web-1
 
 默认配置明文落盘（靠 0600 权限保护）。若担心磁盘被窃取，登录时加 `--encrypt`：会话令牌会用口令加密（argon2id 派生密钥 + AES-256-GCM）封进 `client.json` 的 `sealed` 字段；CLI 身份私钥始终明文存在 `cli-identity.json`，不进 sealed，靠 0600 文件权限保护。代价是之后每条命令都要输一次配置口令；口令没有找回机制，忘了只能重新 `exvia login`（不加 `--encrypt` 即回到明文配置）。`server`/`fingerprint` 保持明文，便于诊断。
 
+### 多中继环境（profiles）
+
+一份 CLI 身份可以对应多个中继环境：`exvia --profile prod ls`，或设 `EXVIA_PROFILE=prod` 后直接 `exvia ls`（全局参数，所有子命令可用）。不传 profile 时行为与旧版完全一致，零迁移。
+
+- 布局：顶层 `client.json` / `aliases.json` / `machines.json` / `known_agents.json` 是默认 profile；带 profile 时改读写 `<配置目录>/profiles/<name>/` 下的同名文件，目录首次使用自动创建并保持 0700。
+- `cli-identity.json` 永远在顶层，所有 profile 共用：切换 profile 不会换 CLI 公钥，agent 白名单无需改动，`exvia pubkey` 在任何 profile 下输出相同值。
+- profile 名只允许 `[A-Za-z0-9._-]`；空、`.`、`..`、路径分隔符与模式字符会被拒绝（防路径穿越）。
+- `--encrypt` 的 sealed 块始终封装共享身份。解封后若与顶层身份不一致会硬报错（提示重新 login），绝不静默用错钥；顶层身份缺失时用 sealed 中的身份回填，所有 profile 继续共用。
+
 CLI 与目标 agent 之间同样固定公钥（TOFU），但首连不再静默信任：没有预置锚时，交互终端当场显示对端指纹请确认，非交互环境（脚本）直接拒绝——报错里附可直接复制的 `exvia known add` 锚定命令；批量自动化可设 `EXVIA_ACCEPT_FIRST_SEEN=1` 恢复旧的静默放行。确认或锚定后公钥才落盘，之后不符即拒绝。用 `exvia known list` 查看台账、`exvia known rm <别名或id>` 重置对某台机器的信任（仅在确认目标机重装过身份时才这么做）。
 
 预置锚（推荐）：TOFU 的首连窗口本要靠"信任中继的介绍"记账，这一步可以带外关闭——agent `enroll` 成功的输出里带一条现成的 `exvia known add <machine_id> <x25519_pub>`，在首连前的 CLI 上原样执行它，即把对端公钥预置进 `known_agents.json`（0600，纯本地）。之后首连核对的是预置值，不符即拒；预置值与既有 TOFU 记录相同时幂等（提示 `already anchored`），不同则拒绝并提示先 `known rm`，绝不静默覆盖。

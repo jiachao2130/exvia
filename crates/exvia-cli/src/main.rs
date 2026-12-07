@@ -21,6 +21,10 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(name = "exvia", about = "exvia remote ops client", version)]
 struct Cli {
+    /// use an isolated relay environment; state lives in <config>/profiles/<NAME>
+    /// (default: the top-level config dir). Also reads EXVIA_PROFILE.
+    #[arg(long, global = true, env = "EXVIA_PROFILE", value_name = "NAME")]
+    profile: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -438,6 +442,10 @@ async fn main() {
         )
         .init();
     let cli = Cli::parse();
+    if let Err(e) = config::init_profile(cli.profile) {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
     if let Err(e) = run(cli.cmd).await {
         eprintln!("error: {e:#}");
         std::process::exit(1);
@@ -1119,5 +1127,25 @@ mod tests {
                 assert!(script.contains(cmd), "{cmd} missing from script");
             }
         }
+    }
+
+    #[test]
+    fn profile_flag_is_global_and_documented() {
+        // 既可在子命令前，也可在子命令后（global = true）
+        let cli = Cli::try_parse_from(["exvia", "--profile", "prod", "ls"]).unwrap();
+        assert_eq!(cli.profile.as_deref(), Some("prod"));
+        let cli = Cli::try_parse_from(["exvia", "alias", "list", "--profile", "staging"]).unwrap();
+        assert_eq!(cli.profile.as_deref(), Some("staging"));
+        let cli =
+            Cli::try_parse_from(["exvia", "exec", "--profile", "dev", "m", "--", "true"]).unwrap();
+        assert_eq!(cli.profile.as_deref(), Some("dev"));
+
+        // --help 必须能发现它；环境变量名也写在帮助里
+        let help = match Cli::try_parse_from(["exvia", "--help"]) {
+            Ok(_) => panic!("--help should not parse as a command"),
+            Err(e) => e.to_string(),
+        };
+        assert!(help.contains("--profile"), "{help}");
+        assert!(help.contains("EXVIA_PROFILE"), "{help}");
     }
 }

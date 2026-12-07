@@ -48,7 +48,7 @@
 %endif
 
 Name:           exvia
-Version:        0.2.0
+Version:        0.2.1
 Release:        1%{?dist}
 Summary:        Remote operations tool for outbound-restricted networks (relay + agent + cli)
 License:        MulanPSL-2.0
@@ -135,6 +135,13 @@ install -Dpm644 exvia.fish %{buildroot}%{_datadir}/fish/vendor_completions.d/exv
 %{_bindir}/exvia-relay
 
 %changelog
+* Mon Dec 07 2026 Jia Chao <jiachao2130@126.com> - 0.2.1-1
+- Patch release: CLI profiles (--profile / EXVIA_PROFILE, shared CLI
+  identity, per-profile state), multi-user agent install (--user with
+  a per-user systemd unit and home-based identity), upgrade-agent.sh
+  with a 120s deadman rollback, and a macOS arm64 release tarball with
+  per-leg SHA256SUMS. No protocol changes.
+
 * Sat Nov 28 2026 Jia Chao <jiachao2130@126.com> - 0.2.0-1
 - Security and robustness release: CLI first-contact confirmation,
   two-tier trusted-key allowlist, expiring enrollment tokens, stdin

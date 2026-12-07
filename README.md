@@ -19,7 +19,7 @@ exvia 由三个组件组成：
 - 命令与 ssh 习惯对齐：`exec` / `shell` / `put` / `get` / `forward -L -R`，支持多机批量执行与分发。
 - 被管机 enroll 一次后常驻在线，断线按指数退避自动重连，无需人工干预。
 - 滚动升级窗口内新旧版本可混跑（minor 相差不超过 1），升级不必停全量。
-- `exvia-agent install` 直接输出可落盘的 systemd unit；机器别名、TOFU 台账、shell 补全（bash/zsh/fish）等本地便利机制齐备。
+- `exvia-agent install` 直接输出可落盘的 systemd unit；`--user <name>` 为其他 OS 用户生成独立 unit（每用户一个 agent）。机器别名、TOFU 台账、shell 补全（bash/zsh/fish）等本地便利机制齐备。
 
 ## 功能
 
@@ -38,7 +38,7 @@ exvia 由三个组件组成：
 - 分组：机器标签，`exvia ls --tag <tag>`。
 - 机器别名：本机 `exvia alias add <名字> <machine_id>`，之后所有命令可用短名；`exvia ls` 显示 ALIAS 列。
 - CLI 侧台账与补全：`exvia known add/list/rm` 管理对端公钥 TOFU 台账——`add` 用 agent enroll 输出里给出的现成命令在首连前预置公钥（首连改为核对预置值，不再信任中继介绍），`rm` 重置对某台机器的信任（不再需要手删文件）；`exvia completion bash|zsh|fish` 输出静态补全脚本。
-- 服务化：systemd unit（`exvia-agent install`），开机自启、崩溃拉起。
+- 服务化：systemd unit（`exvia-agent install`；`--user <name>` 支持每用户一个 agent），开机自启、崩溃拉起。
 - 凭证生命周期：自签证书默认有效期 3650 天（`--cert-validity-days`，仅作用于新证书），到期前 30 天启动告警；管理员令牌超过 365 天提示轮换。两者都不强制过期——自托管单点半夜失效等于把人锁在门外，判断权留给运维。
 - 版本协同：三个二进制均支持 `--version`；中继与 agent 允许相邻小版本共存（N 与 N-1 互通，不兼容时给出明确升级提示），滚动升级不会一刀切断线。
 
@@ -62,6 +62,7 @@ exvia-agent enroll --server wss://<中继地址>:8443 \
     --trusted-cli-key <CLI_A 公钥> --trusted-cli-key <CLI_B 公钥>
 exvia-agent install --identity /var/lib/exvia-agent/identity.json | sudo tee /etc/systemd/system/exvia-agent.service
 sudo systemctl enable --now exvia-agent
+#    多用户机器：exvia-agent install --user alice（unit 带 User=alice，身份默认落在 alice 家目录）
 
 # 3. 操作者 —— 登录令牌/密码可用 `-` 交互输入或 EXVIA_TOKEN / EXVIA_PASSWORD 环境变量
 exvia login --server wss://<中继地址>:8443 --token <管理员令牌> --fingerprint <指纹> \
@@ -115,10 +116,11 @@ RPM 源码包：`make srpm`（产物在 `dist/`，含 spec；构建依赖见 spe
 
 推送 `v*` tag 自动触发发布流水线：x86_64 / aarch64 / loongarch64 三个架构的
 静态 musl 构建（无 glibc 依赖，任意同架构 Linux 直接运行）→ RPM 三件套 +
-src.rpm + 裸二进制 tar.gz，汇入同一个 GitHub Release。x86_64 与 aarch64 在
-原生 runner 上跑全量单测与 53 项 e2e 回归；loongarch64 为交叉构建，附
-qemu 冒烟。日常门禁（fmt/clippy/单测，stable + 最低工具链双腿）见
-`.github/workflows/ci.yml`。
+src.rpm + 裸二进制 tar.gz；macOS arm64（`aarch64-apple-darwin`）在 macos-14
+原生构建，产出裸二进制 tar.gz。全部产物汇入同一个 GitHub Release，每条腿附
+按架构命名的 SHA256SUMS。x86_64 与 aarch64 在原生 runner 上跑全量单测与 e2e
+回归；loongarch64 为交叉构建（补全在宿主机生成）。日常门禁（fmt/clippy/单测，
+stable + 最低工具链双腿）见 `.github/workflows/ci.yml`。
 
 ## 文档
 

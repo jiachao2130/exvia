@@ -102,6 +102,13 @@ exvia-agent install --identity /var/lib/exvia-agent/identity.json | sudo tee /et
 sudo systemctl enable --now exvia-agent
 ```
 
+**多用户：每个 OS 用户一个 agent。** 一台机器要分别给多个用户提供被管环境时，用 `exvia-agent install --user <name>` 为指定用户生成 unit：unit 带 `User=<name>`，不写 `--identity` 时身份默认落在该用户家目录的 `.config/exvia/agent/identity.json`（用户不存在会明确报错）。unit 仍打到 stdout 可直接落盘，stderr 附带目录创建、enroll、落 unit 与启用的现成命令。要点：
+
+- 每个用户是独立的 agent 进程与独立身份，要各自 `exvia-relay token create` 签发令牌、各自 enroll；CLI 白名单也分别维护（同一个 CLI 公钥可以写进多个 agent）。
+- 身份目录必须先归该用户所有（命令模板里的 `install -d -m 700 -o <user> -g <user> ...`，root 执行），enroll 也要以该用户身份跑（模板用 `runuser -u <user> --`），否则 root 写下的 0600 身份文件该用户的 agent 读不到。
+- 服务名按用户区分，如 `/etc/systemd/system/exvia-agent-alice.service`、`systemctl status exvia-agent-alice`；service 之间互不影响，升级/重启各自独立。
+- 不带 `--user` 的用法保持原样（unit 归当前用户、`--identity` 必填），单用户/root 部署不需要改动。
+
 unit 加固刻意保守：只保留 `NoNewPrivileges=true`，不加 `PrivateTmp` / `ProtectHome` / `ProtectSystem`——文件传输要写真实路径（含 `/home` 下的任意目标目录），文件系统视图隔离会让 `put`/`get` 写不进部署目标，全路径运维能力优先。
 
 运行期行为：断线指数退避重连（1s→60s，带抖动）；心跳以约 20–55s 的随机间隔发送，中继 90s 判死；证书指纹不符会直接拒绝连接（防中间人）。
@@ -345,6 +352,29 @@ relay 收到 SIGTERM（`systemctl stop/restart`）会优雅收尾：停止接入
 make srpm                     # 一键生成 RPM 源码包（产物在 dist/）
 # 或手工：cargo build --release 后替换三端二进制，重启 exvia-agent / exvia-relay 服务
 ```
+
+### agent 升级（脚本方式）
+
+RPM 部署的日常 patch 升级用入库脚本，把真实用过的流程固化成一步：
+
+```sh
+scripts/upgrade-agent.sh exvia-0.2.1-1.musl.x86_64.rpm \
+    exvia-agent-0.2.1-1.musl.x86_64.rpm exvia-relay-0.2.1-1.musl.x86_64.rpm
+# 第四个参数可换服务名，默认 exvia-agent
+```
+
+脚本要求 root，先校验三个包名（装反/拿错包直接拒绝）与目标服务存在，备份
+`/usr/bin/{exvia,exvia-agent,exvia-relay}` 到 `/tmp/*.pre-upgrade.bak`，然后在
+**同一个 rpm 事务**里升级三个包——子包用 `Requires: exvia = %{version}-%{release}`
+钉住主包，分开装会被依赖检查拒绝。`--nosignature` 是因为 Fedora 系默认
+`%_pkgverify_level all` 拒绝无签名包，完整性请先核对 Release 的 SHA256SUMS。
+
+升级前脚本会拉起 120 秒 deadman 看门狗：到点检查服务是否 active，不 active 就
+删除新 `exvia-agent`、放回 `/tmp/exvia-agent.pre-upgrade.bak` 并重启，日志追加
+到 `/root/exvia-upgrade.log`。因此**升级命令返回后还要等过 120 秒窗口**，服务
+持续 active 才算成功。手工回滚同理：`rm` 新二进制后拷回备份再 restart（先 rm
+是为了绕开运行中二进制的 ETXTBSY）；要回退 rpm 数据库则用旧包
+`rpm -Uvh --oldpackage`。
 
 ## 容量参考（本机回环实测，非跨公网实测）
 

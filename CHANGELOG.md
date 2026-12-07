@@ -3,14 +3,28 @@
 版本号在 `Cargo.toml` 的 `[workspace.package]`，三端共用。兼容窗口见
 `docs/operations.md`：major 相同、minor 相差不超过 1，且不低于 `MIN_COMPAT_MINOR`。
 
-## Unreleased
+## 0.2.1 — 多用户部署、升级脚本与 macOS 产物
 
-- CLI：新增 profiles（多中继环境切换）。`exvia --profile <name> ...` 或
+patch 版本：无协议变化，混合版本窗口仍按 operations.md 的 minor 规则；不带
+`--user` 的 `install` 输出内容与 0.2.0 一致。
+
+- CLI：profiles（多中继环境切换）。`exvia --profile <name> ...` 或
   `EXVIA_PROFILE=<name>` 把 `client.json` / `aliases.json` / `machines.json` /
   `known_agents.json` 隔离到 `<配置目录>/profiles/<name>/`；默认 profile 仍是顶层
   目录，行为与旧版完全一致、零迁移。`cli-identity.json` 始终由所有 profile 共享，
   切换 profile 不换 CLI 公钥；`--encrypt` 只封共享身份，解封后与顶层身份不一致
-  会硬报错，绝不用错钥。
+  会硬报错，绝不用错钥。该功能在 0.2.0 之后的提交里已实现，版本号随本次 patch
+  一并发布。
+- agent：`exvia-agent install --user <name>` 为指定 OS 用户生成 unit：带
+  `User=<name>`，身份默认取 `<home>/.config/exvia/agent/identity.json`（用户不
+  存在时明确报错）。unit 仍输出到 stdout 可直接落盘，stderr 追加目录创建、
+  enroll 与 systemd 启用的现成命令。不带 `--user` 时 `--identity` 仍必填。
+- 运维：新增 `scripts/upgrade-agent.sh`——三个 RPM 单事务升级（子包钉主包版本），
+  升级前拉起 120 秒 deadman 看门狗：服务未 active 时回滚旧 `exvia-agent` 二进制
+  并重启，日志写 `/root/exvia-upgrade.log`；旧二进制备份在
+  `/tmp/*.pre-upgrade.bak`。
+- 发布：新增 `aarch64-apple-darwin`（macOS arm64）产物——裸二进制 tar.gz +
+  按腿命名的 `SHA256SUMS-darwin-aarch64`，与 Linux 产物汇入同一 Release。
 
 ## 0.2.0 — 安全与韧性集中加固
 

@@ -1,8 +1,9 @@
-# 发布流水线：tag v* 或手动触发。三架构静态 musl 构建（x86_64 / aarch64 走
-# 原生 runner，loongarch64 用 cargo-zigbuild 交叉；交叉任务在宿主机生成 shell
+# 发布流水线：tag v* 或手动触发。Linux 三架构静态 musl 构建（x86_64 / aarch64
+# 走原生 runner，loongarch64 用 cargo-zigbuild 交叉；交叉任务在宿主机生成 shell
 # 补全后交给 spec，不依赖 qemu/binfmt）→ 产出 RPM
 # 三件套（spec 的 prebuilt_dir 路径，%%build 不再重复编译）+ src.rpm +
-# 裸静态二进制 tar.gz，汇入同一个 GitHub Release。版本号取自 Cargo.toml，
+# 裸静态二进制 tar.gz；macOS arm64 在 macos-14 原生构建，只出裸二进制 tar.gz
+# 与校验和（无 RPM）。全部产物汇入同一个 GitHub Release。版本号取自 Cargo.toml，
 # 不在这里维护第二份。
 name: release
 
@@ -224,9 +225,66 @@ jobs:
           name: srpms
           path: ~/rpmbuild/SRPMS/*.src.rpm
 
+  # macOS 产物单独一条腿：GitHub 的 macos-14 本身就是 arm64，直接原生构建。
+  # RPM 与 e2e 都依赖 Linux 工具链（rpmbuild、/proc、netcat 探针），这里只出
+  # 裸二进制 tar.gz + 校验和，上传/发布方式与 Linux 腿保持一致。
+  build-macos:
+    name: darwin-aarch64
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-aarch64-apple-darwin
+
+      - name: unit tests
+        # 串行跑测试的理由同 Linux 腿（重 CPU 的 argon2 测试会饿死时序测试）
+        env:
+          RUST_TEST_THREADS: "1"
+        run: cargo test --workspace --locked
+
+      - name: release build
+        run: cargo build --release --locked --target aarch64-apple-darwin
+
+      - name: strip
+        run: |
+          for b in exvia exvia-agent exvia-relay; do
+            strip "target/aarch64-apple-darwin/release/$b" || true
+          done
+
+      - name: version
+        id: meta
+        run: echo "version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
+
+      - name: binary tarball
+        run: |
+          tar czf "exvia-${{ steps.meta.outputs.version }}-aarch64-apple-darwin.tar.gz" \
+            -C "target/aarch64-apple-darwin/release" exvia exvia-agent exvia-relay
+
+      - name: stage artifacts
+        run: |
+          mkdir -p dist-assets
+          cp -a exvia-*-aarch64-apple-darwin.tar.gz dist-assets/
+          # macOS 没有 sha256sum；shasum -a 256 的输出格式与 sha256sum 一致
+          # （<hash>  <file>），按腿命名避免 release 的 merge-multiple 同名冲突
+          ( cd dist-assets && shasum -a 256 -- * ) > SHA256SUMS-darwin-aarch64
+          mv SHA256SUMS-darwin-aarch64 dist-assets/
+
+      - name: upload artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: darwin-aarch64
+          path: dist-assets
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
